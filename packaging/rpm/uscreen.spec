@@ -1,5 +1,5 @@
 Name:           uscreen
-Version:        1.2.15
+Version:        1.2.16
 Release:        1%{?dist}
 Summary:        Android tablet as a USB second display and graphics tablet
 License:        MIT

@@ -3,7 +3,7 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
-## Unreleased
+## 1.2.16 — 2026-12-01
 
 - Tablet slots follow what is attached: `max_tablets` can be `"auto"` (the default for a new config; it uses the EVDI displays that exist) or a number as before, which stays a ceiling. A tablet takes a slot only when the UScreen app is installed on it (or visible, with app auto-launch off), USB and Wi-Fi still count once, and stale `adb reverse` pairs left by a restart are cleaned up. The setting moved next to the app auto-launch option in the settings window
   ([#64](https://github.com/majmichu1/UScreen/pull/64) by H234598).
