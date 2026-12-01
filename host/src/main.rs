@@ -997,7 +997,7 @@ async fn adb_monitor(
                 *previous = status;
             }
         }
-        let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
+        let candidates = if scanned { devices.clone() } else { Vec::new() };
         devices = eligible_tablets(devices, &app_states);
         let mut found = pick_device(&devices, current.as_deref());
 
