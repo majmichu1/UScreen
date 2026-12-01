@@ -27,6 +27,8 @@ please add yours.
 | Omarchy Quarto (Arch) | Hyprland | Intel UHD (Comet Lake-U), `h264_vaapi` | works with a Galaxy Tab S7+ (1.2.14, PKGBUILD) over USB; S Pen works; capture to FIFO p50 16.5 ms | [issue #56](https://github.com/majmichu1/UScreen/issues/56) |
 | Ultramarine 44 (Fedora 44) | KDE Plasma, Wayland | Intel Iris Xe (Alder Lake), `h264_vaapi` | works with a Galaxy Tab S10 FE (1.2.14, `.rpm`, evdi 1.15.1 built from source) over USB; pen pressure, tilt, hover and button confirmed; encode→display p50 32.9 ms | [issue #59](https://github.com/majmichu1/UScreen/issues/59) |
 | Ubuntu 22.04 LTS | not stated | AMD Ryzen 7 PRO, `libx264` | works with a Lenovo Tab M10 Plus (3rd gen) (1.2.15, `.deb`); the reporter set 30 fps for smooth use | [issue #62](https://github.com/majmichu1/UScreen/issues/62) |
+| Garuda Linux (KDE Lite) | KDE Plasma | AMD Ryzen 9 5900X, `libx264` | works with an NVIDIA Shield Tablet on LineageOS 15.1 (1.2.15); encode→display p50 89 ms, p95 127 ms | [issue #63](https://github.com/majmichu1/UScreen/issues/63) |
+| Q4OS Andromeda | KDE Plasma 6.2 | `h264_vaapi` | works with a Lenovo Idea Tab Plus (Android 16, Tab Pen Plus) on the same laptop as #17 (1.2.15); 1920x1200 at 60 fps gave about 250 ms, 2560x1600 at 90 fps was too slow | [issue #66](https://github.com/majmichu1/UScreen/issues/66) |
 
 Requirements that follow from the design:
 
