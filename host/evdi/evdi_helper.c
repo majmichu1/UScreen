@@ -1140,13 +1140,15 @@ static int find_evdi_device(void) {
         while ((drm_entry = readdir(drm_dir)) != NULL) {
             if (strncmp(drm_entry->d_name, "card", 4) != 0)
                 continue;
+            /* Only cards under an evdi.N platform device get here, so card0
+               is a legitimate EVDI card too (the compositor may only open
+               that one). Take the lowest across all devices. */
             int card = atoi(drm_entry->d_name + 4);
-            if (card > 0) {
+            if (found < 0 || card < found) {
                 found = card;
             }
         }
         closedir(drm_dir);
-        if (found >= 0) break;
     }
     closedir(dir);
     return found;

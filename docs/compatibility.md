@@ -82,6 +82,7 @@ Requirements that follow from the design:
 | Amazon Fire 7 (9th gen) | Fire OS 7 (Android 9) | — | works over micro USB at 60 fps / 20 Mbps; MediaTek MT8163 decoder | [issue #27](https://github.com/majmichu1/UScreen/issues/27) |
 | Samsung Galaxy Tab A9+ | 16 | — | works on Ubuntu 26.04 GNOME | [issue #28](https://github.com/majmichu1/UScreen/issues/28) |
 | Lenovo Tab4 8 Plus (TB-8704F) | 11 | — | works on Fedora 44 Cinnamon | [issue #46](https://github.com/majmichu1/UScreen/issues/46) |
+| CachyOS | KDE Plasma 6.8.3, Wayland | Intel (Raptor Lake) iGPU, `h264_vaapi` | works with a Galaxy Tab S7 (Android 13, S Pen) (1.2.16); encode→display p50 about 127 ms, p95 about 135 ms; about 10 s to connect after start | [issue #68](https://github.com/majmichu1/UScreen/issues/68) |
 
 Any Android 8.1+ device with a hardware H.264 decoder should work — the app
 reports its own panel size and the virtual display is generated to match.

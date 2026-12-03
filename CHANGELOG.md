@@ -3,6 +3,12 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## 1.2.17 — 2026-12-02
+
+- The EVDI helper no longer skips `card0`. With two virtual displays where one is `card0` (for example `card0` and `card2`, and the compositor only opens `card0`) it bound the other one, so the tablet showed as connected but no display appeared in KDE. It now takes the lowest EVDI card ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).
+
+- An app that stays alive on the tablet but never authenticates is no longer launched again every 5 seconds; the wait between launches now keeps growing until the app has stayed up for as long as the current wait ([#67](https://github.com/majmichu1/UScreen/issues/67) log, #69).
+
 ## 1.2.16 — 2026-12-01
 
 - Tablet slots follow what is attached: `max_tablets` can be `"auto"` (the default for a new config; it uses the EVDI displays that exist) or a number as before, which stays a ceiling. A tablet takes a slot only when the UScreen app is installed on it (or visible, with app auto-launch off), USB and Wi-Fi still count once, and stale `adb reverse` pairs left by a restart are cleaned up. The setting moved next to the app auto-launch option in the settings window

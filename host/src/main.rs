@@ -1206,9 +1206,11 @@ async fn adb_monitor(
                     continue;
                 }
                 match app_running(serial).await {
-                    Some(true) => {
-                        // Seen alive: the next disappearance starts the
-                        // backoff from the beginning again.
+                    Some(true) if last_relaunch.elapsed() >= relaunch_wait => {
+                        // Stayed up for as long as the current wait: the next
+                        // disappearance starts the backoff from the beginning
+                        // again. Resetting on every poll would re-front an app
+                        // that is alive but never authenticates every 5 s.
                         relaunch_wait = std::time::Duration::from_secs(5);
                     }
                     Some(false) if last_relaunch.elapsed() >= relaunch_wait => {
