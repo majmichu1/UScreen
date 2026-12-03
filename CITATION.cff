@@ -7,8 +7,8 @@ authors:
 repository-code: "https://github.com/majmichu1/UScreen"
 url: "https://majmichu1.github.io/UScreen/"
 license: MIT
-version: "1.2.16"
-date-released: "2026-12-01"
+version: "1.2.17"
+date-released: "2026-12-02"
 keywords:
   - linux
   - android
