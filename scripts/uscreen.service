@@ -13,6 +13,9 @@ Type=simple
 # baked-in resolution and disables auto-resolution, so the display would stop
 # following the tablet. Without it the daemon generates an EDID at runtime for
 # whatever resolution is configured or reported.
+# A daemon started by hand or by an older settings window would make this
+# unit fail with "already running" and restart forever; take over from it.
+ExecStartPre=-%h/.local/bin/uscreen stop
 ExecStart=%h/.local/bin/uscreen --helper %h/.local/bin/evdi_helper start
 ExecStop=%h/.local/bin/uscreen stop
 Restart=on-failure

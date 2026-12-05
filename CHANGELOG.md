@@ -3,6 +3,14 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## 1.2.18 — 2026-12-05
+
+- Enabling autostart (or starting the service) while a daemon started by hand or by the settings window was still running left `uscreen.service` restarting forever with "daemon already running". The service now stops that daemon first and takes over ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).
+
+- `uscreen stop` waits until the daemon has actually exited, and only signals real UScreen daemons: a PID file left over from before a reboot could name an unrelated process, which `stop` then terminated and `start` refused to run beside.
+
+- The settings window uses the `uscreen` installed beside it, so an old copy left in `~/.local/bin` no longer shadows a packaged update ([#69](https://github.com/majmichu1/UScreen/issues/69)).
+
 ## 1.2.17 — 2026-12-02
 
 - The EVDI helper no longer skips `card0`. With two virtual displays where one is `card0` (for example `card0` and `card2`, and the compositor only opens `card0`) it bound the other one, so the tablet showed as connected but no display appeared in KDE. It now takes the lowest EVDI card ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).

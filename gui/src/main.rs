@@ -167,10 +167,8 @@ fn pid_path() -> PathBuf {
 }
 
 fn find_uscreen_bin() -> Option<PathBuf> {
-    let installed = PathBuf::from(format!("{}/.local/bin/uscreen", home()));
-    if installed.exists() {
-        return Some(installed);
-    }
+    // The daemon installed beside this window is the one that matches it. A
+    // leftover copy in ~/.local/bin must not shadow a packaged update.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("uscreen");
@@ -178,6 +176,10 @@ fn find_uscreen_bin() -> Option<PathBuf> {
                 return Some(sibling);
             }
         }
+    }
+    let installed = PathBuf::from(format!("{}/.local/bin/uscreen", home()));
+    if installed.exists() {
+        return Some(installed);
     }
     // Fall back to PATH
     if Command::new("uscreen").arg("--version").output().is_ok() {

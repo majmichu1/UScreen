@@ -5,6 +5,9 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+# A daemon started by hand or by an older settings window would make this
+# unit fail with "already running" and restart forever; take over from it.
+ExecStartPre=-/usr/bin/uscreen stop
 ExecStart=/usr/bin/uscreen start
 ExecStop=/usr/bin/uscreen stop
 Restart=on-failure

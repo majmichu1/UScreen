@@ -164,28 +164,14 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     }
 
     // Refuse to start a second daemon on top of a live one: the PID file is
-    // a single slot, so `uscreen stop` only ever kills the most recently
-    // started process — any earlier instance still running would become
-    // permanently untracked, and both would keep writing/reading the same
-    // EVDI FIFO, corrupting frames and starving the encoder.
-    if let Ok(existing) = std::fs::read_to_string(&pid_path) {
-        if let Ok(existing_pid) = existing.trim().parse::<i32>() {
-            let alive = std::path::Path::new(&format!("/proc/{}", existing_pid)).exists();
-            if alive {
-                anyhow::bail!(
-                    "uscreen daemon already running (PID: {}). Run `uscreen stop` first.",
-                    existing_pid
-                );
-            }
-        }
-    }
-
-    // A daemon that lost its PID file (see remove_pid_file_if_ours) is still
-    // a daemon; two of them fight over the EVDI device and the FIFO.
+    // a single slot, and two daemons keep writing and reading the same EVDI
+    // FIFO, corrupting frames and starving the encoder. The processes are
+    // looked at rather than the file: after a reboot a stale file can name
+    // any process at all.
     let others = other_daemons();
     if !others.is_empty() {
         anyhow::bail!(
-            "uscreen daemon already running (PID {:?}, untracked). Run `uscreen stop` first.",
+            "uscreen daemon already running (PID {:?}). Run `uscreen stop` first.",
             others
         );
     }
@@ -1848,38 +1834,49 @@ async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16) ->
     Ok(())
 }
 
+/// How long `uscreen stop` waits for a daemon to finish tearing down.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a process is still doing anything. A zombie has already exited.
+fn process_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with('Z')))
+        .unwrap_or(false)
+}
+
+/// Stop every daemon of this user and wait until it is gone, so that whatever
+/// starts next (the service's `ExecStartPre`, a restart from the settings
+/// window) does not run into the one still shutting down.
 async fn stop_daemon() -> Result<()> {
-    let pid_path = get_pid_path();
-
-    if pid_path.exists() {
-        let pid_str = std::fs::read_to_string(&pid_path)?;
-        let pid: u32 = pid_str.trim().parse()?;
+    let daemons = other_daemons();
+    if daemons.is_empty() {
+        info!("uscreen daemon is not running");
+    }
+    for &pid in &daemons {
         info!("Stopping uscreen daemon (PID: {})", pid);
-
-        let result = tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await?;
-
-        if result.status.success() {
-            let _ = std::fs::remove_file(&pid_path);
-            info!("uscreen daemon stopped");
-        } else {
-            // Fallback: try pkill but exclude our own PID
-            for p in other_daemons() {
-                unsafe { libc::kill(p as i32, libc::SIGTERM); }
-            }
-            let _ = std::fs::remove_file(&pid_path);
-            info!("uscreen daemon stopped (fallback)");
-        }
-    } else {
-        // No PID file, try pkill but exclude self
-        for p in other_daemons() {
-            unsafe { libc::kill(p as i32, libc::SIGTERM); }
-        }
-        info!("uscreen daemon stopped (no PID file)");
+        unsafe { libc::kill(pid as i32, libc::SIGTERM); }
     }
 
+    let started = std::time::Instant::now();
+    while daemons.iter().any(|&pid| process_running(pid)) {
+        if started.elapsed() >= STOP_TIMEOUT {
+            anyhow::bail!("uscreen daemon did not exit within {:?}", STOP_TIMEOUT);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let pid_path = get_pid_path();
+    if let Ok(text) = std::fs::read_to_string(&pid_path) {
+        // Only a file that no longer names a live daemon is removed.
+        let live = text.trim().parse::<u32>().is_ok_and(|p| other_daemons().contains(&p));
+        if !live {
+            let _ = std::fs::remove_file(&pid_path);
+        }
+    }
+    if !daemons.is_empty() {
+        info!("uscreen daemon stopped");
+    }
     Ok(())
 }
 
