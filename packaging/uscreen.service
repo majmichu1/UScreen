@@ -9,7 +9,10 @@ Type=simple
 # unit fail with "already running" and restart forever; take over from it.
 ExecStartPre=-/usr/bin/uscreen stop
 ExecStart=/usr/bin/uscreen start
-ExecStop=/usr/bin/uscreen stop
+# No ExecStop: systemd's SIGTERM stops the daemon. An ExecStop would also run
+# after `uscreen stop` and take down a daemon started right after it.
+# mixed: only the daemon is signalled, so it can wind its helper and ffmpeg down.
+KillMode=mixed
 Restart=on-failure
 RestartSec=3
 

@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## 1.2.19 — 2026-12-05
+
+- With autostart on, restarting the daemon from the settings window (or `uscreen stop` followed by `uscreen start`) usually left nothing running: the service's `ExecStop` ran after the old daemon had exited and stopped the new one. The service no longer has an `ExecStop` ([#69](https://github.com/majmichu1/UScreen/issues/69)).
+
 ## 1.2.18 — 2026-12-05
 
 - Enabling autostart (or starting the service) while a daemon started by hand or by the settings window was still running left `uscreen.service` restarting forever with "daemon already running". The service now stops that daemon first and takes over ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).
