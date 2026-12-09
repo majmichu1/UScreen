@@ -320,7 +320,7 @@ struct XInputDevice {
     is_slave_keyboard: bool,
 }
 
-/// Parse `xinput list --short` lines into `(name, id, kind)` entries.
+/// Parse `xinput list --short` lines into `XInputDevice` entries.
 ///
 /// `xinput list --short` formats each row as:
 ///   `⎜   ↳ UScreen Touch                           <TAB>id=18<TAB>[slave  pointer  (2)]`
