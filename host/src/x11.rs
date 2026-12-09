@@ -9,42 +9,81 @@
 //! The pointer device is mapped too, unlike on KWin: `map-to-output` works on
 //! any absolute device, so the cursor parked where the pen was lifted needs
 //! no desktop-wide conversion here.
-//!
-//! Written from the `xrandr` and `xinput` manuals without an X11 desktop to
-//! run it on; every command's outcome is logged.
 
 use tracing::{info, warn};
 
-/// One native RandR subscription for the daemon. Polling the connection is
-/// nonblocking and sends no X requests; remapping runs only after an event.
-pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+struct Watchers {
+    output: tokio::sync::watch::Receiver<()>,
+    device: tokio::sync::watch::Receiver<()>,
+}
+
+/// One native X11 subscription for the daemon (RandR output changes + XInput2
+/// slave-pointer hot-plug). Polling the connection is nonblocking and sends no
+/// X requests; remapping runs only after an event.
+fn watchers() -> Option<&'static Watchers> {
     use x11rb::connection::Connection;
-    use x11rb::protocol::{randr::{ConnectionExt, NotifyMask}, Event};
-    static CHANGES: std::sync::OnceLock<Option<tokio::sync::watch::Receiver<()>>> = std::sync::OnceLock::new();
+    use x11rb::protocol::{
+        randr::{ConnectionExt as _, NotifyMask},
+        xinput::{ConnectionExt as _, DeviceType, EventMask, HierarchyMask, XIEventMask},
+        Event,
+    };
+    static WATCHERS: std::sync::OnceLock<Option<Watchers>> = std::sync::OnceLock::new();
     if !active() { return None; }
-    CHANGES.get_or_init(|| {
+    WATCHERS.get_or_init(|| {
         let (conn, screen) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots[screen].root;
         conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)
             .ok()?.check().ok()?;
-        let (tx, rx) = tokio::sync::watch::channel(());
+        // Also watch XInput2 hierarchy events so xf86-input-libinput's lazy
+        // tablet tool sub-devices ("UScreen Pen Pen (0)", "UScreen Pen Eraser (0)")
+        // get mapped the moment a stylus first enters proximity.
+        let xi_ok = conn.xinput_xi_query_version(2, 0).ok().and_then(|c| c.reply().ok()).is_some()
+            && conn.xinput_xi_select_events(
+                root,
+                &[EventMask { deviceid: 0, mask: vec![XIEventMask::HIERARCHY] }],
+            ).ok().and_then(|c| c.check().ok()).is_some();
+        if !xi_ok {
+            warn!("X11 XInput2 hierarchy subscription unavailable — lazy stylus sub-devices will not auto-remap");
+        }
+        let (out_tx, output) = tokio::sync::watch::channel(());
+        let (dev_tx, device) = tokio::sync::watch::channel(());
         tokio::spawn(async move {
             loop {
-                let mut changed = false;
+                let mut output_changed = false;
+                let mut device_added = false;
                 loop {
                     match conn.poll_for_event() {
-                        Ok(Some(Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_))) => changed = true,
+                        Ok(Some(Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_))) => output_changed = true,
+                        Ok(Some(Event::XinputHierarchy(ev))) => {
+                            if ev.infos.iter().any(|i| {
+                                u32::from(i.flags & (HierarchyMask::SLAVE_ADDED | HierarchyMask::SLAVE_ATTACHED | HierarchyMask::DEVICE_ENABLED)) != 0
+                                    && u16::from(i.type_) == u16::from(DeviceType::SLAVE_POINTER)
+                            }) {
+                                device_added = true;
+                            }
+                        }
                         Ok(Some(_)) => {}
                         Ok(None) => break,
-                        Err(error) => { warn!("X11 monitor subscription ended: {}", error); return; }
+                        Err(error) => { warn!("X11 event subscription ended: {}", error); return; }
                     }
                 }
-                if changed { let _ = tx.send(()); }
+                if output_changed { let _ = out_tx.send(()); }
+                if device_added { let _ = dev_tx.send(()); }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         });
-        Some(rx)
-    }).clone()
+        Some(Watchers { output, device })
+    }).as_ref()
+}
+
+pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    watchers().map(|w| w.output.clone())
+}
+
+/// Fires when Xorg adds a new slave pointer (such as xf86-input-libinput's
+/// lazy `"UScreen Pen Pen (0)"` / `"UScreen Pen Eraser (0)"` sub-devices).
+pub fn device_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    watchers().map(|w| w.device.clone())
 }
 
 fn command_exists(name: &str) -> bool {
@@ -273,24 +312,92 @@ fn belongs_to(listed: &str, wanted: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XInputDevice {
+    name: String,
+    id: String,
+    is_slave_pointer: bool,
+    is_slave_keyboard: bool,
+}
+
+/// Parse `xinput list --short` lines into `(name, id, kind)` entries.
+///
+/// `xinput list --short` formats each row as:
+///   `⎜   ↳ UScreen Touch                           <TAB>id=18<TAB>[slave  pointer  (2)]`
+///   `    ↳ UScreen Pen                             <TAB>id=19<TAB>[slave  keyboard (3)]`
+fn parse_xinput_list(text: &str) -> Vec<XInputDevice> {
+    let mut devices = Vec::new();
+    for line in text.lines() {
+        let Some((lhs, rhs)) = line.split_once("\tid=") else {
+            continue;
+        };
+        let name = lhs
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '⎡' | '⎜' | '⎣' | '↳' | '∼'))
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut rest = rhs.split_whitespace();
+        let Some(id) = rest.next() else {
+            continue;
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let kind: Vec<&str> = rhs
+            .split_once('[')
+            .and_then(|(_, s)| s.split_once(']'))
+            .map(|(inside, _)| inside.split_whitespace().collect())
+            .unwrap_or_default();
+        let is_slave_pointer = kind.starts_with(&["slave", "pointer"]);
+        let is_slave_keyboard = kind.starts_with(&["slave", "keyboard"]);
+        devices.push(XInputDevice {
+            name: name.to_string(),
+            id: id.to_string(),
+            is_slave_pointer,
+            is_slave_keyboard,
+        });
+    }
+    devices
+}
+
 /// Pin each of `wanted` to `output`. Returns how many of them `xinput` knew
 /// and accepted.
+///
+/// Only `[slave pointer]` entries are mapped (by numeric id so duplicate
+/// pointer/keyboard names never collide). Under `xf86-input-libinput`, a
+/// tablet device (`"UScreen Pen"`) initially appears as a 0-class
+/// `[slave keyboard]` parent whose `[slave pointer]` sub-devices
+/// (`"UScreen Pen Pen (0)"`, `"UScreen Pen Eraser (0)"`) are created lazily on
+/// first proximity; trying `map-to-output` on the parent fails with `BadMatch`.
+/// When that parent is already listed, count it as known and let
+/// `device_changes()` map the tool sub-devices as soon as they appear.
 pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
-    let Some((true, listing)) = run("xinput", &["list", "--name-only"]).await else {
+    let Some((true, listing)) = run("xinput", &["list", "--short"]).await else {
         return 0;
     };
+    let devices = parse_xinput_list(&listing);
     let mut done = 0;
     for w in wanted {
         let mut ok = false;
-        for listed in listing.lines().map(str::trim).filter(|l| belongs_to(l, w)) {
-            match run("xinput", &["map-to-output", listed, output]).await {
+        for dev in devices.iter().filter(|d| d.is_slave_pointer && belongs_to(&d.name, w)) {
+            match run("xinput", &["map-to-output", &dev.id, output]).await {
                 Some((true, _)) => {
-                    info!("Mapped '{}' to output {}", listed, output);
+                    info!("Mapped '{}' (id={}) to output {}", dev.name, dev.id, output);
                     ok = true;
                 }
-                Some((false, text)) => warn!("xinput map-to-output '{}': {}", listed, text.trim()),
+                Some((false, text)) => {
+                    warn!("xinput map-to-output '{}' (id={}): {}", dev.name, dev.id, text.trim());
+                }
                 None => warn!("xinput could not be run"),
             }
+        }
+        if !ok && devices.iter().any(|d| d.is_slave_keyboard && d.name == *w) {
+            info!(
+                "'{}' is a libinput tablet parent without pointer sub-devices yet — will map on first pen proximity",
+                w
+            );
+            ok = true;
         }
         done += ok as usize;
     }
@@ -379,5 +486,41 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert!(belongs_to("UScreen Pen 2 stylus", "UScreen Pen 2"));
         assert!(!belongs_to("UScreen Pointer", "UScreen Pen"));
         assert!(belongs_to("UScreen Pen 2", "UScreen Pen 2"));
+    }
+
+    #[test]
+    fn parses_xinput_short_and_separates_slave_pointers_from_keyboards() {
+        let listing = "\
+⎡ Virtual core pointer                    \tid=2\t[master pointer  (3)]
+⎜   ↳ Virtual core XTEST pointer              \tid=4\t[slave  pointer  (2)]
+⎜   ↳ UScreen Touch                           \tid=18\t[slave  pointer  (2)]
+⎜   ↳ UScreen Pointer                         \tid=20\t[slave  pointer  (2)]
+⎜   ↳ UScreen Pen Pen (0)                     \tid=21\t[slave  pointer  (2)]
+⎜   ↳ UScreen Pen Eraser (0)                  \tid=22\t[slave  pointer  (2)]
+⎣ Virtual core keyboard                   \tid=3\t[master keyboard (2)]
+    ↳ Virtual core XTEST keyboard             \tid=5\t[slave  keyboard (3)]
+    ↳ UScreen Pen                             \tid=19\t[slave  keyboard (3)]
+∼ Floating Test                           \tid=25\t[floating slave]
+";
+        let devs = parse_xinput_list(listing);
+        assert_eq!(devs.len(), 10);
+
+        let pen_pointers: Vec<(&str, &str)> = devs
+            .iter()
+            .filter(|d| d.is_slave_pointer && belongs_to(&d.name, "UScreen Pen"))
+            .map(|d| (d.name.as_str(), d.id.as_str()))
+            .collect();
+        assert_eq!(
+            pen_pointers,
+            [("UScreen Pen Pen (0)", "21"), ("UScreen Pen Eraser (0)", "22")]
+        );
+
+        let pen_parent = devs.iter().find(|d| d.name == "UScreen Pen").unwrap();
+        assert_eq!(pen_parent.id, "19");
+        assert!(!pen_parent.is_slave_pointer);
+        assert!(pen_parent.is_slave_keyboard);
+
+        let master = devs.iter().find(|d| d.id == "2").unwrap();
+        assert!(!master.is_slave_pointer && !master.is_slave_keyboard);
     }
 }
