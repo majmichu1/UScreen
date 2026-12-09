@@ -380,7 +380,9 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
     let mut done = 0;
     for w in wanted {
         let mut ok = false;
+        let mut saw_pointer = false;
         for dev in devices.iter().filter(|d| d.is_slave_pointer && belongs_to(&d.name, w)) {
+            saw_pointer = true;
             match run("xinput", &["map-to-output", &dev.id, output]).await {
                 Some((true, _)) => {
                     info!("Mapped '{}' (id={}) to output {}", dev.name, dev.id, output);
@@ -392,7 +394,7 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
                 None => warn!("xinput could not be run"),
             }
         }
-        if !ok && devices.iter().any(|d| d.is_slave_keyboard && d.name == *w) {
+        if !saw_pointer && devices.iter().any(|d| d.is_slave_keyboard && d.name == *w) {
             info!(
                 "'{}' is a libinput tablet parent without pointer sub-devices yet — will map on first pen proximity",
                 w
