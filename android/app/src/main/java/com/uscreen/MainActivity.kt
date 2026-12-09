@@ -14,6 +14,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -43,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
     private var activeSurfaceView: SurfaceView? = null
+    private var pendingAreaReport: Runnable? = null
     private lateinit var prefs: Prefs
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,9 +113,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Report the real screen size (landscape-oriented) so the host can
-        // size the virtual display to match this tablet exactly.
-        reportDisplayArea()
+        // Keep full-panel dimensions as a decoder hint; when avoidCutout is on,
+        // wait until the padded SurfaceView settles before reporting to the host.
+        reportDisplayArea(sendToHost = !prefs.avoidCutout)
 
         setContent {
             UScreenTheme {
@@ -128,7 +131,11 @@ class MainActivity : ComponentActivity() {
                         activeSurfaceView = surfaceView
                         videoReceiver?.setSurface(surfaceView)
                         touchCapture?.setSurfaceView(surfaceView)
-                        reportDisplayArea(surfaceView.width, surfaceView.height)
+                        if (prefs.avoidCutout) {
+                            scheduleDisplayAreaReport(surfaceView.width, surfaceView.height)
+                        } else {
+                            reportDisplayArea(surfaceView.width, surfaceView.height, sendToHost = true)
+                        }
                     },
                     onSurfaceDestroyed = {
                         activeSurfaceView = null
@@ -140,12 +147,14 @@ class MainActivity : ComponentActivity() {
                     },
                     onAvoidCutoutChange = { avoid ->
                         prefs.avoidCutout = avoid
+                        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+                        pendingAreaReport = null
                         applyCutoutMode()
                         if (!avoid) {
-                            reportDisplayArea()
+                            reportDisplayArea(sendToHost = true)
                         } else {
                             activeSurfaceView?.let { sv ->
-                                reportDisplayArea(sv.width, sv.height)
+                                scheduleDisplayAreaReport(sv.width, sv.height)
                             }
                         }
                     }
@@ -338,8 +347,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun scheduleDisplayAreaReport(surfaceW: Int, surfaceH: Int) {
+        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+        val task = Runnable {
+            pendingAreaReport = null
+            reportDisplayArea(surfaceW, surfaceH, sendToHost = true)
+        }
+        pendingAreaReport = task
+        window.decorView.postDelayed(task, 150L)
+    }
+
     @Suppress("DEPRECATION")
-    private fun reportDisplayArea(surfaceW: Int? = null, surfaceH: Int? = null) {
+    private fun reportDisplayArea(
+        surfaceW: Int? = null,
+        surfaceH: Int? = null,
+        sendToHost: Boolean = true,
+    ) {
         val size = android.graphics.Point().also {
             windowManager.defaultDisplay.getRealSize(it)
         }
@@ -362,7 +385,9 @@ class MainActivity : ComponentActivity() {
             xdpi = dm.xdpi,
             ydpi = dm.ydpi,
         ) ?: return
-        touchCapture?.setNativeResolution(area.width, area.height, area.widthMm, area.heightMm)
+        if (sendToHost) {
+            touchCapture?.setNativeResolution(area.width, area.height, area.widthMm, area.heightMm)
+        }
         videoReceiver?.formatWidth = area.width
         videoReceiver?.formatHeight = area.height
     }
@@ -423,6 +448,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+        pendingAreaReport = null
         stopTiltListener()
         stopService(Intent(this, StreamingService::class.java))
     }
@@ -993,7 +1020,13 @@ private fun SettingsSheet(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = avoidCutout,
+                            role = Role.Switch,
+                            onValueChange = onAvoidCutoutChange
+                        )
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Avoid display cutout", fontSize = 14.sp, color = Color(0xFFB0B0C0))
@@ -1007,7 +1040,7 @@ private fun SettingsSheet(
                     Spacer(Modifier.width(12.dp))
                     Switch(
                         checked = avoidCutout,
-                        onCheckedChange = onAvoidCutoutChange,
+                        onCheckedChange = null,
                         colors = SwitchDefaults.colors(checkedTrackColor = Accent)
                     )
                 }
