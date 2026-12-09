@@ -944,7 +944,7 @@ fn report_transport(r: &mut Report, serial: &str) {
 }
 
 fn recommended_hevc_encoder(configured: &str, has_nvidia: bool) -> &'static str {
-    if configured.ends_with("_vaapi") || (!configured.ends_with("_nvenc") && !has_nvidia) {
+    if configured.ends_with("_vaapi") || !has_nvidia {
         "hevc_vaapi"
     } else {
         "hevc_nvenc"
@@ -968,6 +968,7 @@ mod tests {
     fn recommends_hevc_encoder_matching_host_gpu() {
         assert_eq!(recommended_hevc_encoder("h264_vaapi", false), "hevc_vaapi");
         assert_eq!(recommended_hevc_encoder("h264_vaapi", true), "hevc_vaapi");
+        assert_eq!(recommended_hevc_encoder("h264_nvenc", false), "hevc_vaapi");
         assert_eq!(recommended_hevc_encoder("h264_nvenc", true), "hevc_nvenc");
         assert_eq!(recommended_hevc_encoder("libx264", false), "hevc_vaapi");
         assert_eq!(recommended_hevc_encoder("libx264", true), "hevc_nvenc");
