@@ -1402,7 +1402,14 @@ impl InputServer {
                                 if ident_map.device_count > 2 {
                                     names.push(ident_map.pointer.as_str());
                                 }
-                                crate::x11::map_devices(&names, output).await;
+                                for attempt in 0..4 {
+                                    if attempt > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                    }
+                                    if crate::x11::map_devices(&names, output).await >= names.len() {
+                                        break;
+                                    }
+                                }
                             }
                             continue;
                         }
