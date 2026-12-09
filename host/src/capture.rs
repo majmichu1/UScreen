@@ -263,6 +263,14 @@ pub struct CaptureManager {
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn vaapi_filter(ten_bit: bool) -> &'static str {
+    if ten_bit {
+        "format=p010,hwupload"
+    } else {
+        "format=nv12,hwupload"
+    }
+}
+
 impl CaptureManager {
     pub fn new(config: CaptureConfig) -> Self {
         let (mode_tx, mode_rx) = watch::channel(None);
@@ -811,7 +819,7 @@ impl CaptureManager {
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
 
-        if encoder == "h264_vaapi" {
+        if encoder.ends_with("_vaapi") {
             encoder_args.extend_from_slice(&[
                 "-vaapi_device".into(),
                 crate::encoders::vaapi_device(),
@@ -857,18 +865,16 @@ impl CaptureManager {
             fifo_path_for(self.config.instance),
         ]);
 
-        if encoder == "h264_vaapi" {
+        if encoder.ends_with("_vaapi") {
             encoder_args.extend_from_slice(&[
                 "-vf".into(),
-                "format=nv12,hwupload".into(),
+                vaapi_filter(ten_bit).into(),
             ]);
-        }
-
-        // The FIFO carries 8-bit NV12, so 10-bit encoding needs a conversion
-        // first. Done here rather than in the helper to keep the FIFO format
-        // single: the helper stays the one thing that never has to know which
-        // codec is in use.
-        if ten_bit {
+        } else if ten_bit {
+            // The FIFO carries 8-bit NV12, so 10-bit encoding needs a conversion
+            // first. Done here rather than in the helper to keep the FIFO format
+            // single: the helper stays the one thing that never has to know which
+            // codec is in use.
             encoder_args.extend_from_slice(&["-vf".into(), "format=p010le".into()]);
         }
 
@@ -929,7 +935,7 @@ impl CaptureManager {
                     "main10".into(),
                 ]);
             }
-        } else if encoder == "h264_vaapi" {
+        } else if encoder.ends_with("_vaapi") {
             // Constant quality, for the same reason as NVENC above: a static
             // desktop should cost nothing, and the bitrate is only a ceiling.
             encoder_args.extend_from_slice(&[
@@ -946,6 +952,12 @@ impl CaptureManager {
                 "-idr_interval".into(),
                 "1".into(),
             ]);
+            if ten_bit {
+                encoder_args.extend_from_slice(&[
+                    "-profile:v".into(),
+                    "main10".into(),
+                ]);
+            }
             // The default of 2 keeps each frame inside the encoder until the
             // next one arrives. Older ffmpeg has no such queue and no option.
             if crate::encoders::has_option(&encoder, "async_depth").await {
@@ -971,7 +983,7 @@ impl CaptureManager {
             ]);
         } else {
             anyhow::bail!(
-                "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, or libx264",
+                "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, or libx264",
                 encoder
             );
         }
@@ -1918,6 +1930,12 @@ mod tests {
         assert_eq!(Codec::from_encoder("libx264"), Codec::H264);
         assert_eq!(Codec::from_encoder("hevc_nvenc"), Codec::Hevc);
         assert_eq!(Codec::from_encoder("hevc_vaapi"), Codec::Hevc);
+    }
+
+    #[test]
+    fn vaapi_filter_switches_to_p010_for_ten_bit() {
+        assert_eq!(vaapi_filter(false), "format=nv12,hwupload");
+        assert_eq!(vaapi_filter(true), "format=p010,hwupload");
     }
 
     #[test]

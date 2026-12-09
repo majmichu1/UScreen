@@ -268,9 +268,11 @@ mod tests {
 
     #[test]
     fn vaapi_setup_names_the_chosen_render_node() {
-        let a = setup_args("h264_vaapi", "/dev/dri/renderD129");
-        assert_eq!(a[0], "-vaapi_device");
-        assert_eq!(a[1], "/dev/dri/renderD129");
+        for enc in ["h264_vaapi", "hevc_vaapi"] {
+            let a = setup_args(enc, "/dev/dri/renderD129");
+            assert_eq!(a[0], "-vaapi_device", "{enc}");
+            assert_eq!(a[1], "/dev/dri/renderD129", "{enc}");
+        }
         assert!(setup_args("h264_nvenc", "/dev/dri/renderD129").is_empty());
     }
 }
