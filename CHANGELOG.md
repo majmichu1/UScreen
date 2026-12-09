@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Unreleased
+
+- An interrupted ADB package check preserves an already assigned tablet display. UScreen only treats the app as missing when Android reports a completed package check with no installed path.
+
 ## 1.2.19 — 2026-12-05
 
 - With autostart on, restarting the daemon from the settings window (or `uscreen stop` followed by `uscreen start`) usually left nothing running: the service's `ExecStop` ran after the old daemon had exited and stopped the new one. The service no longer has an `ExecStop` ([#69](https://github.com/majmichu1/UScreen/issues/69)).
