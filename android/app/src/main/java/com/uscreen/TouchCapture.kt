@@ -56,10 +56,36 @@ class TouchCapture {
     @Volatile private var nativeHeightMm = 0
 
     fun setNativeResolution(width: Int, height: Int, widthMm: Int = 0, heightMm: Int = 0) {
-        nativeWidth = width
-        nativeHeight = height
-        nativeWidthMm = widthMm
-        nativeHeightMm = heightMm
+        synchronized(this) {
+            if (nativeWidth == width && nativeHeight == height &&
+                nativeWidthMm == widthMm && nativeHeightMm == heightMm) {
+                return
+            }
+            nativeWidth = width
+            nativeHeight = height
+            nativeWidthMm = widthMm
+            nativeHeightMm = heightMm
+            val ws = webSocket
+            if (isConnected && ws != null && nativeWidth > 0 && nativeHeight > 0) {
+                sendResolution(ws)
+            }
+        }
+    }
+
+    private fun sendResolution(ws: WebSocket) {
+        if (nativeWidth <= 0 || nativeHeight <= 0) return
+        val res = JSONObject().apply {
+            put("type", "resolution")
+            put("width", nativeWidth)
+            put("height", nativeHeight)
+            if (nativeWidthMm > 0 && nativeHeightMm > 0) {
+                put("width_mm", nativeWidthMm)
+                put("height_mm", nativeHeightMm)
+            }
+        }
+        ws.send(res.toString())
+        Log.i(TAG, "Reported native resolution: ${nativeWidth}x${nativeHeight} " +
+                "(${nativeWidthMm}x${nativeHeightMm} mm)")
     }
 
     private val client = OkHttpClient.Builder()
@@ -83,20 +109,7 @@ class TouchCapture {
                         put("token", t)
                     }.toString())
                 } ?: Log.w(TAG, "No session token yet — the host will send one")
-                if (nativeWidth > 0 && nativeHeight > 0) {
-                    val res = JSONObject().apply {
-                        put("type", "resolution")
-                        put("width", nativeWidth)
-                        put("height", nativeHeight)
-                        if (nativeWidthMm > 0 && nativeHeightMm > 0) {
-                            put("width_mm", nativeWidthMm)
-                            put("height_mm", nativeHeightMm)
-                        }
-                    }
-                    webSocket.send(res.toString())
-                    Log.i(TAG, "Reported native resolution: ${nativeWidth}x${nativeHeight} " +
-                            "(${nativeWidthMm}x${nativeHeightMm} mm)")
-                }
+                sendResolution(webSocket)
                 sendPendingConfig(webSocket)
                 pendingMode?.let {
                     webSocket.send(it.toString())
@@ -213,7 +226,13 @@ class TouchCapture {
      * touches down. Returns true only for pen hover, so nothing else the
      * activity might want to do with generic motion events is disturbed.
      */
-    fun handleHoverEvent(event: MotionEvent, width: Int, height: Int): Boolean {
+    fun handleHoverEvent(
+        event: MotionEvent,
+        width: Int,
+        height: Int,
+        offsetX: Float = 0f,
+        offsetY: Float = 0f,
+    ): Boolean {
         if (!isConnected) return false
         val vw = width.coerceAtLeast(1).toFloat()
         val vh = height.coerceAtLeast(1).toFloat()
@@ -221,7 +240,7 @@ class TouchCapture {
             MotionEvent.ACTION_HOVER_ENTER,
             MotionEvent.ACTION_HOVER_MOVE -> {
                 if (!isPenLike(event, 0)) return false
-                sendPenEvent(event, 0, 3, vw, vh)
+                sendPenEvent(event, 0, 3, vw, vh, offsetX, offsetY)
                 true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -454,9 +473,10 @@ class TouchCapture {
     }
 
     private fun sendPenEvent(event: MotionEvent, index: Int, action: Int,
-                              vw: Float, vh: Float) {
-        val x = event.getX(index) / vw
-        val y = event.getY(index) / vh
+                              vw: Float, vh: Float,
+                              offsetX: Float = 0f, offsetY: Float = 0f) {
+        val x = ((event.getX(index) - offsetX) / vw).coerceIn(0f, 1f)
+        val y = ((event.getY(index) - offsetY) / vh).coerceIn(0f, 1f)
         val pressure = event.getPressure(index).toDouble()
         val (tiltX, tiltY) = decomposeTilt(
             getAxis(event, MotionEvent.AXIS_TILT, index),
