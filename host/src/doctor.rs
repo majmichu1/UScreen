@@ -401,15 +401,26 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
             (_, _, true) => r.line(Level::Ok, "tablet codec", "HEVC, and the host is sending it"),
             (true, true, false) => {
                 r.line(Level::Ok, "tablet codec", "HEVC Main10 supported in hardware");
-                r.hint(&format!(
-                    "optional: switch the encoder to {} for sharper text at the same \
-                     bitrate, and tick 10-bit to smooth gradients",
-                    hevc_enc
-                ));
+                if crate::encoders::works(hevc_enc).await {
+                    if crate::encoders::probe_ten_bit(hevc_enc).await.is_ok() {
+                        r.hint(&format!(
+                            "optional: switch the encoder to {} for sharper text at the same \
+                             bitrate, and tick 10-bit to smooth gradients",
+                            hevc_enc
+                        ));
+                    } else {
+                        r.hint(&format!(
+                            "optional: switch the encoder to {} for sharper text at the same bitrate",
+                            hevc_enc
+                        ));
+                    }
+                }
             }
             (true, false, false) => {
                 r.line(Level::Ok, "tablet codec", "HEVC supported (8-bit)");
-                r.hint(&format!("optional: switch the encoder to {} for sharper text", hevc_enc));
+                if crate::encoders::works(hevc_enc).await {
+                    r.hint(&format!("optional: switch the encoder to {} for sharper text", hevc_enc));
+                }
             }
             (false, _, false) => r.line(
                 Level::Ok,
