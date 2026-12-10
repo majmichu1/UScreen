@@ -6,6 +6,11 @@ Full notes for each version are on the
 ## Unreleased
 
 - An interrupted ADB package check preserves an already assigned tablet display. UScreen only treats the app as missing when Android reports a completed package check with no installed path.
+  ([#73](https://github.com/majmichu1/UScreen/pull/73) by H234598).
+
+- New `hevc_vaapi` encoder for AMD and Intel, 8-bit and 10-bit, also in the settings window. `uscreen doctor` no longer suggests `hevc_nvenc` on a machine without NVIDIA. Some GPUs encode HEVC far slower than H.264; if it lags, go back to `h264_vaapi` ([#74](https://github.com/majmichu1/UScreen/pull/74) by italovisconti).
+
+- X11: the pen now maps to the tablet's screen with `xf86-input-libinput`, which creates its pen and eraser devices only when the pen first comes close. Before this, mapping failed with `BadMatch` and the pen drove the whole desktop ([#71](https://github.com/majmichu1/UScreen/pull/71) by italovisconti).
 
 ## 1.2.19 — 2026-12-05
 

@@ -414,12 +414,14 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
                             hevc_enc
                         ));
                     }
+                    hint_vaapi_hevc_latency(r, hevc_enc);
                 }
             }
             (true, false, false) => {
                 r.line(Level::Ok, "tablet codec", "HEVC supported (8-bit)");
                 if crate::encoders::works(hevc_enc).await {
                     r.hint(&format!("optional: switch the encoder to {} for sharper text", hevc_enc));
+                    hint_vaapi_hevc_latency(r, hevc_enc);
                 }
             }
             (false, _, false) => r.line(
@@ -951,6 +953,14 @@ fn report_transport(r: &mut Report, serial: &str) {
         r.hint("plug the USB cable in for steady latency; the daemon prefers it automatically");
     } else {
         r.line(Level::Ok, "transport", "USB");
+    }
+}
+
+/// HEVC over VAAPI backed up badly on an Intel iGPU at 2960x1848, so the
+/// suggestion comes with the way back.
+fn hint_vaapi_hevc_latency(r: &mut Report, encoder: &str) {
+    if encoder == "hevc_vaapi" {
+        r.hint("some GPUs encode HEVC much slower than H.264: if it lags, go back to h264_vaapi");
     }
 }
 
