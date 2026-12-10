@@ -1417,10 +1417,23 @@ async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
     if !auto_launch {
         return app_visible(serial).await;
     }
-    let (code, text) = app_query(serial, &["pm", "path", "com.uscreen"]).await?;
-    match code {
-        0 => Some(text.lines().any(|line| line.starts_with("package:"))),
-        1 if text.trim().is_empty() => Some(false),
+    // Legacy ADB shells can report a successful client exit even if the remote
+    // operation failed or its output was interrupted. Check Android's exit code.
+    let command = format!("pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"");
+    let (code, text) = app_query(serial, &[&command]).await?;
+    if code != 0 {
+        return None;
+    }
+    parse_package_probe_result(&text)
+}
+
+const PACKAGE_PROBE_STATUS: &str = "USCREEN_PACKAGE_STATUS=";
+
+fn parse_package_probe_result(text: &str) -> Option<bool> {
+    let (output, status) = text.strip_suffix('\n')?.rsplit_once('\n')?;
+    match status.trim_end_matches('\r').strip_prefix(PACKAGE_PROBE_STATUS)? {
+        "0" if output.lines().any(|line| line.starts_with("package:/")) => Some(true),
+        "1" if output.trim().is_empty() => Some(false),
         _ => None,
     }
 }
@@ -1974,6 +1987,25 @@ mod tests {
         assert_eq!(tablets, ["left", "s5e", "right"]);
         assert_eq!(pick_device(&tablets, Some("s5e")).as_deref(), Some("s5e"));
         assert_eq!(pick_device(&tablets, None).as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn package_probe_requires_a_complete_android_reply() {
+        for (reply, expected) in [
+            ("package:/data/app/base.apk\r\n\r\nUSCREEN_PACKAGE_STATUS=0\r\n", Some(true)),
+            ("package:/data/app/base.apk\npackage:/data/app/split.apk\n\nUSCREEN_PACKAGE_STATUS=0\n", Some(true)),
+            ("\r\nUSCREEN_PACKAGE_STATUS=1\r\n", Some(false)),
+            ("", None),
+            ("package:/data/app/base.apk\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=0\n", None),
+            ("warning\n\nUSCREEN_PACKAGE_STATUS=1\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=127\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=", None),
+            ("\nUSCREEN_PACKAGE_STATUS=1", None),
+            ("\nUSCREEN_PACKAGE_STATUS=1\ntrailing output\n", None),
+        ] {
+            assert_eq!(parse_package_probe_result(reply), expected, "{reply:?}");
+        }
     }
 
     #[test]
