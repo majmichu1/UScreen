@@ -1100,7 +1100,7 @@ async fn map_and_note_area(
     ident: &DeviceIdentity,
     card: Option<u32>,
     devices: &Arc<std::sync::Mutex<InjectDevices>>,
-) {
+) -> Option<String> {
     let output = map_devices_to_output(pen_only, ident, card).await;
     let area = match output.as_deref() {
         Some(o) if crate::hyprland::active() => crate::hyprland::output_area(o).await,
@@ -1119,6 +1119,7 @@ async fn map_and_note_area(
             x * 100.0, y * 100.0, w * 100.0, h * 100.0
         );
     }
+    output
 }
 
 /// Where `output` sits on the desktop, as fractions of the whole desktop:
@@ -1373,11 +1374,12 @@ impl InputServer {
             let initial = *mode_rx.borrow_and_update();
             let card0 = *card_rx.borrow_and_update();
             let mut output_changes = crate::x11::output_changes();
+            let mut device_changes = crate::x11::device_changes();
             // The first mapping waits for the virtual display to be enabled
             // like every later one, so it runs in the background rather than
             // holding up the accept loop below.
             tokio::spawn(async move {
-                map_and_note_area(initial, &ident_map, card0, &devices).await;
+                let mut last_output = map_and_note_area(initial, &ident_map, card0, &devices).await;
                 loop {
                     tokio::select! {
                         r = mode_rx.changed() => { if r.is_err() { break; } }
@@ -1388,6 +1390,29 @@ impl InputServer {
                                 None => std::future::pending().await,
                             }
                         } => { if r.is_err() { output_changes = None; continue; } }
+                        r = async {
+                            match device_changes.as_mut() {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if r.is_err() { device_changes = None; continue; }
+                            if let Some(ref output) = last_output {
+                                let mut names = vec![ident_map.touch.as_str(), ident_map.pen.as_str()];
+                                if ident_map.device_count > 2 {
+                                    names.push(ident_map.pointer.as_str());
+                                }
+                                for attempt in 0..4 {
+                                    if attempt > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                    }
+                                    if crate::x11::map_devices(&names, output).await >= names.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
                     let pen_only = *mode_rx.borrow();
                     let card = *card_rx.borrow();
@@ -1403,7 +1428,7 @@ impl InputServer {
                         if pen_only { "pen-only" } else { "second screen" },
                         card.map(|c| format!(" (card{})", c)).unwrap_or_default()
                     );
-                    map_and_note_area(pen_only, &ident_map, card, &devices).await;
+                    last_output = map_and_note_area(pen_only, &ident_map, card, &devices).await;
                 }
             });
         }
