@@ -10,7 +10,7 @@ icon or CLI flags (flags win over the file). Restart the daemon, or press
 
 | Key | Default | Allowed | What it does |
 |---|---|---|---|
-| `encoder` | `h264_nvenc` | `h264_nvenc`, `hevc_nvenc`, `h264_vaapi`, `libx264` | Video encoder. `uscreen doctor` shows which ones work on this machine; `uscreen check-encoder -- NAME` tests one without starting the daemon. |
+| `encoder` | `h264_nvenc` | `h264_nvenc`, `hevc_nvenc`, `h264_vaapi`, `hevc_vaapi`, `libx264` | Video encoder. `uscreen doctor` shows which ones work on this machine; `uscreen check-encoder -- NAME` tests one without starting the daemon. |
 | `fps` | `60` | 10–90 | Target frame rate. |
 | `bitrate` | `20000` | 1000–60000 (kbps) | Ceiling for bursts. With constant quality it is `quality`, not this, that sets sharpness. |
 | `quality` | `18` | 12–32 | Constant-quality target: lower is sharper and uses more bits. |

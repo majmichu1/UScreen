@@ -79,7 +79,7 @@ COMMANDS
   doctor          diagnose the setup and print fixes
 
 OPTIONS (override ~/.config/uscreen/config.toml for this run only)
-  --encoder <NAME>      h264_nvenc, hevc_nvenc, h264_vaapi, libx264
+  --encoder <NAME>      h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, libx264
   --fps <N>             frame rate (30–90)
   --bitrate <KBPS>      bitrate ceiling
   --width/--height <N>  capture size (auto_resolution off)
@@ -94,7 +94,7 @@ OPTIONS (override ~/.config/uscreen/config.toml for this run only)
 
 - NVIDIA: `h264_nvenc` (default) or `hevc_nvenc` — see the codec section of
   the README for when HEVC and `ten_bit` are worth it.
-- AMD/Intel: `h264_vaapi`, constant-quality via `quality`.
+- AMD/Intel: `h264_vaapi` or `hevc_vaapi`, constant-quality via `quality`.
 - CPU: `libx264`, `ultrafast`/`zerolatency`; expect 30 fps at most on a laptop.
 
 `quality` is what governs picture quality; `bitrate` is only a ceiling for

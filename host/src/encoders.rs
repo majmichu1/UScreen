@@ -77,7 +77,7 @@ pub async fn ensure_vaapi_device(configured: &str) {
                 return;
             }
             for node in render_nodes() {
-                if probe_with("h264_vaapi", Some(&node)).await.is_ok() {
+                if probe_with("h264_vaapi", Some(&node), false).await.is_ok() {
                     if node != DEFAULT_VAAPI_DEVICE {
                         info!("VAAPI device: {} ({} cannot encode here)", node, DEFAULT_VAAPI_DEVICE);
                     }
@@ -90,14 +90,20 @@ pub async fn ensure_vaapi_device(configured: &str) {
 }
 
 /// Extra ffmpeg arguments an encoder needs before it will accept a frame.
-fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
+fn setup_args(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Vec<String> {
     match encoder {
         "h264_vaapi" | "hevc_vaapi" => vec![
             "-vaapi_device".into(),
             vaapi_device.into(),
             "-vf".into(),
-            "format=nv12,hwupload".into(),
+            if ten_bit && encoder.contains("hevc") {
+                "format=p010,hwupload"
+            } else {
+                "format=nv12,hwupload"
+            }
+            .into(),
         ],
+        "hevc_nvenc" if ten_bit => vec!["-vf".into(), "format=p010le".into()],
         _ => vec![],
     }
 }
@@ -110,11 +116,23 @@ pub async fn probe(encoder: &str) -> Result<(), String> {
     if encoder.contains("vaapi") {
         ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device).await;
     }
-    probe_with(encoder, None).await
+    probe_with(encoder, None, false).await
+}
+
+/// Like [`probe`], but also checks 10-bit (`main10` / `p010`) encoding for HEVC.
+pub async fn probe_ten_bit(encoder: &str) -> Result<(), String> {
+    if encoder.contains("vaapi") {
+        ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device).await;
+    }
+    probe_with(encoder, None, true).await
 }
 
 /// `probe`, on a given VAAPI render node (`None` = the settled one).
-async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Result<(), String> {
+async fn probe_with(
+    encoder: &str,
+    vaapi_device_override: Option<&str>,
+    ten_bit: bool,
+) -> Result<(), String> {
     let device = vaapi_device_override.map(str::to_string).unwrap_or_else(vaapi_device);
     let mut args: Vec<String> = [
         "-hide_banner",
@@ -135,8 +153,12 @@ async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Resul
     .iter()
     .map(|s| s.to_string())
     .collect();
-    args.extend(setup_args(encoder, &device));
-    args.extend(["-c:v", encoder, "-f", "null", "-"].map(String::from));
+    args.extend(setup_args(encoder, &device, ten_bit));
+    args.extend(["-c:v", encoder].map(String::from));
+    if ten_bit && encoder.contains("hevc") {
+        args.extend(["-profile:v", "main10"].map(String::from));
+    }
+    args.extend(["-f", "null", "-"].map(String::from));
     let run = tokio::process::Command::new("ffmpeg")
         .args(&args)
         .stdout(std::process::Stdio::null())
@@ -268,9 +290,14 @@ mod tests {
 
     #[test]
     fn vaapi_setup_names_the_chosen_render_node() {
-        let a = setup_args("h264_vaapi", "/dev/dri/renderD129");
-        assert_eq!(a[0], "-vaapi_device");
-        assert_eq!(a[1], "/dev/dri/renderD129");
-        assert!(setup_args("h264_nvenc", "/dev/dri/renderD129").is_empty());
+        for enc in ["h264_vaapi", "hevc_vaapi"] {
+            let a = setup_args(enc, "/dev/dri/renderD129", false);
+            assert_eq!(a[0], "-vaapi_device", "{enc}");
+            assert_eq!(a[1], "/dev/dri/renderD129", "{enc}");
+            assert_eq!(a[3], "format=nv12,hwupload", "{enc}");
+        }
+        assert_eq!(setup_args("hevc_vaapi", "/dev/dri/renderD129", true)[3], "format=p010,hwupload");
+        assert_eq!(setup_args("hevc_nvenc", "/dev/dri/renderD129", true), ["-vf", "format=p010le"]);
+        assert!(setup_args("h264_nvenc", "/dev/dri/renderD129", false).is_empty());
     }
 }

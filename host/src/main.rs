@@ -114,6 +114,9 @@ enum Commands {
         /// Render node to check; an explicit empty value selects a device automatically
         #[arg(long)]
         vaapi_device: Option<String>,
+        /// Also probe 10-bit (Main10) encoding when checking HEVC
+        #[arg(long)]
+        ten_bit: bool,
     },
 }
 
@@ -132,14 +135,19 @@ async fn main() -> Result<()> {
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Doctor) => doctor::run().await?,
-        Some(Commands::CheckEncoder { encoder, vaapi_device }) => {
+        Some(Commands::CheckEncoder { encoder, vaapi_device, ten_bit }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
             if encoder.contains("vaapi") {
                 if let Some(device) = vaapi_device {
                     encoders::ensure_vaapi_device(device).await;
                 }
             }
-            encoders::probe(encoder).await.map_err(anyhow::Error::msg)?;
+            let res = if *ten_bit {
+                encoders::probe_ten_bit(encoder).await
+            } else {
+                encoders::probe(encoder).await
+            };
+            res.map_err(anyhow::Error::msg)?;
         }
     }
 

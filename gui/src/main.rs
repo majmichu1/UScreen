@@ -296,10 +296,15 @@ fn stop_daemon() -> Result<(), String> {
     Ok(())
 }
 
-fn check_encoder(encoder: &str, vaapi_device: &str) -> Result<(), String> {
+fn check_encoder(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Result<(), String> {
     let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
+    let mut args = vec!["check-encoder", "--vaapi-device", vaapi_device];
+    if ten_bit {
+        args.push("--ten-bit");
+    }
+    args.extend(["--", encoder]);
     let out = Command::new(bin)
-        .args(["check-encoder", "--vaapi-device", vaapi_device, "--", encoder])
+        .args(&args)
         .output()
         .map_err(|e| format!("Could not check encoder: {}", e))?;
     if out.status.success() {
@@ -418,9 +423,10 @@ impl App {
         }
         let encoder = self.cfg.encoder.clone();
         let vaapi_device = self.cfg.vaapi_device.clone();
+        let ten_bit = self.cfg.ten_bit && encoder.contains("hevc");
         let (tx, result) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(check_encoder(&encoder, &vaapi_device));
+            let _ = tx.send(check_encoder(&encoder, &vaapi_device, ten_bit));
         });
         self.encoder_check = Some(EncoderCheck {
             cfg: self.cfg.clone(),
@@ -660,7 +666,8 @@ impl eframe::App for App {
                         .selected_text(match self.cfg.encoder.as_str() {
                             "h264_nvenc" => "NVIDIA H.264 (NVENC)",
                             "hevc_nvenc" => "NVIDIA HEVC (NVENC)",
-                            "h264_vaapi" | "vaapih264enc" => "AMD / Intel (VAAPI)",
+                            "h264_vaapi" | "vaapih264enc" => "AMD / Intel H.264 (VAAPI)",
+                            "hevc_vaapi" => "AMD / Intel HEVC (VAAPI)",
                             "libx264" => "CPU (libx264)",
                             other => other,
                         })
@@ -678,7 +685,12 @@ impl eframe::App for App {
                             ui.selectable_value(
                                 &mut self.cfg.encoder,
                                 "h264_vaapi".to_string(),
-                                "AMD / Intel (VAAPI)",
+                                "AMD / Intel H.264 (VAAPI)",
+                            );
+                            ui.selectable_value(
+                                &mut self.cfg.encoder,
+                                "hevc_vaapi".to_string(),
+                                "AMD / Intel HEVC (VAAPI)",
                             );
                             ui.selectable_value(
                                 &mut self.cfg.encoder,
@@ -1208,6 +1220,19 @@ mod tests {
                 format!("check-encoder\n--vaapi-device\n{device}\n--\nh264_vaapi\n"));
             assert_eq!(std::fs::read(config_path()).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn probe_passes_ten_bit_only_for_hevc() {
+        if !isolated("probe_passes_ten_bit_only_for_hevc", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/probe-args\"\nexit 1\n") { return; }
+        let mut app = app_with_encoder("hevc_vaapi");
+        app.cfg.ten_bit = true;
+        app.apply(false);
+        wait_for_check(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(home()).join("probe-args")).unwrap(),
+            "check-encoder\n--vaapi-device\n\n--ten-bit\n--\nhevc_vaapi\n"
+        );
     }
 
     #[test]
