@@ -3,11 +3,13 @@
 ## Building from source
 
 Dependencies: Rust (stable), gcc, `pkg-config`, `libdrm` headers, `ffmpeg`,
-`adb`, and the evdi kernel module. See [installation.md](installation.md) for
-the per-distribution package names.
+`adb`, and either the `evdi` kernel module + `libevdi` headers or (for the
+Hyprland headless backend) `wayland-scanner` and `wayland-client` headers. See
+[installation.md](installation.md) for the per-distribution package names.
 
 ```bash
-make build            # EVDI helper (C) + Rust daemon + GUI
+make build            # available C helper(s) + Rust daemon + GUI
+make build-hypr-helper  # Hyprland headless helper only (no libevdi needed)
 make install          # copies to ~/.local/bin, installs the systemd user unit
 make setup-system     # modprobe.d / modules-load.d / udev rule (sudo)
 ```
@@ -55,9 +57,10 @@ host/              Rust daemon
   src/doctor.rs      `uscreen doctor`
   src/osk.rs         KDE on-screen keyboard suppression over D-Bus
   src/kwin.rs        KWin D-Bus calls, through busctl or qdbus
-  src/vdisplay.rs    EVDI discovery via sysfs
+  src/vdisplay.rs    virtual-display discovery (EVDI via sysfs, Hyprland headless) and backend selection
   src/edid.rs        EDID generation for the virtual display
   evdi/              C helper: EVDI framebuffer capture → NV12 → FIFO
+  hypr/              C helper: Hyprland headless output + wlr-screencopy → NV12 → FIFO
 gui/               egui desktop app: status, settings, start/stop
 android/           Kotlin/Compose app: MediaCodec decoder, touch/pen capture
 packaging/         deb control/postinst, rpm spec, PKGBUILD, udev/modprobe files
@@ -79,6 +82,7 @@ COMMANDS
   doctor          diagnose the setup and print fixes
 
 OPTIONS (override ~/.config/uscreen/config.toml for this run only)
+  --backend <MODE>      auto (default), evdi, or headless (Hyprland wlr-screencopy)
   --encoder <NAME>      h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, libx264
   --fps <N>             frame rate (30–90)
   --bitrate <KBPS>      bitrate ceiling
