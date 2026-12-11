@@ -9,43 +9,16 @@
 //! user's config: a monitor rule of their own for the output always wins,
 //! because the output is only touched when Hyprland left it switched off.
 
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use tracing::{info, warn};
 
 /// The instance signature `hyprctl` needs, for a Hyprland that is running.
-///
-/// A systemd user service does not always inherit
-/// `HYPRLAND_INSTANCE_SIGNATURE` (only when the session exports its
-/// environment to systemd), so the newest instance directory under the
-/// runtime dir is the fallback — the same place `hyprctl` looks. Either way
-/// the socket has to accept a connection: a crashed Hyprland leaves its
-/// directory behind, and the user manager can keep an old session's variable
-/// into a later Plasma login, and neither must turn a KDE machine into a
-/// Hyprland one.
 pub fn instance() -> Option<String> {
-    let dir = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").ok()?).join("hypr");
-    let live = |sig: &str| UnixStream::connect(dir.join(sig).join(".socket.sock")).is_ok();
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
-        if !sig.is_empty() && live(&sig) {
-            return Some(sig);
-        }
-    }
-    let mut found: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
-            Some((modified, e.file_name().to_string_lossy().into_owned()))
-        })
-        .collect();
-    found.sort();
-    found.into_iter().rev().map(|(_, sig)| sig).find(|sig| live(sig))
+    crate::vdisplay::hyprland_instance()
 }
 
 /// Whether this is a Hyprland session we can talk to.
 pub fn active() -> bool {
-    instance().is_some()
+    crate::vdisplay::hyprland_active()
 }
 
 async fn hyprctl(args: &[&str]) -> Option<String> {

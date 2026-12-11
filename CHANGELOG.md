@@ -5,7 +5,7 @@ Full notes for each version are on the
 
 ## Unreleased
 
-- Hyprland headless backend (`hypr_helper`): creates a Hyprland headless output (`USCREEN-1`, ...) via `hyprctl` and captures it with `wlr-screencopy`, so UScreen can run on Hyprland without the `evdi` kernel module (for example under Secure Boot with kernel lockdown). Selected automatically when running under Hyprland with no EVDI device available and `hypr_helper` installed, or explicitly via `--backend headless`, `backend = "headless"` in `config.toml`, or `USCREEN_BACKEND=headless`; EVDI remains the default and fallback. `hyprctl keyword` calls also fall back to `hyprctl eval` Lua rules on Hyprland 0.55+ Lua configs.
+- Hyprland headless backend (`hypr_helper`): creates a Hyprland headless output (`USCREEN-1`, ...) via `hyprctl` and captures it with `wlr-screencopy`, so UScreen can run on Hyprland without the `evdi` kernel module (for example under Secure Boot with kernel lockdown). Selected automatically when running under Hyprland with no EVDI device available and `hypr_helper` installed, or explicitly via `--backend headless`, `backend = "headless"` in `config.toml`, or `USCREEN_BACKEND=headless`; EVDI remains the default and fallback. `hyprctl keyword` calls also fall back to `hyprctl eval` Lua rules on Hyprland 0.55+ Lua configs, and `uscreen-gui` suppresses the EVDI setup banner and button when the Hyprland headless backend is active.
 
 - Android tablet detection now resolves the foreground user via `am get-current-user` and probes `pm path --user <id> com.uscreen` (and `pm list packages --user <id>` in `uscreen doctor`), falling back to the unqualified probe if unavailable, so an app installed only for a secondary Android user is recognised without breaking Android 8.1/9.
 
