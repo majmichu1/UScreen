@@ -150,17 +150,24 @@ install_files() {
         src_bin="$PROJECT_DIR/target/release"
     fi
 
-    rm -f "$BIN_DIR/uscreen" "$BIN_DIR/uscreen-gui" "$BIN_DIR/evdi_helper"
+    rm -f "$BIN_DIR/uscreen" "$BIN_DIR/uscreen-gui" "$BIN_DIR/evdi_helper" "$BIN_DIR/hypr_helper"
     cp "$src_bin/uscreen" "$BIN_DIR/uscreen"
     cp "$src_bin/uscreen-gui" "$BIN_DIR/uscreen-gui" 2>/dev/null || warn "uscreen-gui not found, skipping"
     if [ -f "$src_bin/evdi_helper" ]; then
         cp "$src_bin/evdi_helper" "$BIN_DIR/evdi_helper"
         # The release helper finds libevdi next to itself ($ORIGIN rpath).
         [ -f "$src_bin/libevdi.so.1.15.0" ] && cp -P "$src_bin"/libevdi.so.1* "$BIN_DIR/"
-    else
+    elif [ -f "$PROJECT_DIR/host/evdi/evdi_helper" ]; then
         cp "$PROJECT_DIR/host/evdi/evdi_helper" "$BIN_DIR/evdi_helper"
     fi
-    chmod +x "$BIN_DIR/uscreen" "$BIN_DIR/evdi_helper"
+    if [ -f "$src_bin/hypr_helper" ]; then
+        cp "$src_bin/hypr_helper" "$BIN_DIR/hypr_helper"
+    elif [ -f "$PROJECT_DIR/host/hypr/hypr_helper" ]; then
+        cp "$PROJECT_DIR/host/hypr/hypr_helper" "$BIN_DIR/hypr_helper"
+    fi
+    chmod +x "$BIN_DIR/uscreen"
+    [ -f "$BIN_DIR/evdi_helper" ] && chmod +x "$BIN_DIR/evdi_helper"
+    [ -f "$BIN_DIR/hypr_helper" ] && chmod +x "$BIN_DIR/hypr_helper"
     info "Binaries installed to $BIN_DIR"
 
     # Absolute path: the app menu does not necessarily have ~/.local/bin on
