@@ -173,6 +173,7 @@ fn evdi_setup_problem_in(dir: &std::path::Path) -> Option<String> {
 #[derive(Clone)]
 pub struct CaptureConfig {
     pub helper_path: PathBuf,
+    pub backend: crate::vdisplay::Backend,
     /// Explicit EDID override; None = generate one for the configured mode
     pub edid_path: Option<PathBuf>,
     pub encoder: String,
@@ -201,6 +202,7 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             helper_path: PathBuf::from("host/evdi/evdi_helper"),
+            backend: crate::vdisplay::Backend::Evdi,
             edid_path: None,
             encoder: String::from("h264_nvenc"),
             fps: 60,
@@ -358,11 +360,7 @@ impl CaptureManager {
     /// The position is derived at runtime from the existing display geometry so
     /// it works regardless of the laptop's screen resolution or scaling factor.
     async fn enable_evdi_display(card: Option<u32>, position: crate::config::Position) {
-        let evdi_names: Vec<String> = crate::vdisplay::evdi_connectors()
-            .into_iter()
-            .filter(|c| card.is_none_or(|want| c.card == want))
-            .map(|c| c.name)
-            .collect();
+        let evdi_names: Vec<String> = crate::vdisplay::output_names(card);
         if evdi_names.is_empty() {
             warn!("No EVDI connector found in sysfs — cannot enable the virtual display");
             return;
@@ -552,11 +550,7 @@ impl CaptureManager {
     /// screens. Without this the desktop keeps a monitor nobody can see after
     /// the tablet is unplugged, and windows left there are effectively lost.
     pub async fn disable_evdi_display(card: Option<u32>) {
-        let evdi_names: Vec<String> = crate::vdisplay::evdi_connectors()
-            .into_iter()
-            .filter(|c| card.is_none_or(|want| c.card == want))
-            .map(|c| c.name)
-            .collect();
+        let evdi_names: Vec<String> = crate::vdisplay::output_names(card);
         if evdi_names.is_empty() {
             return;
         }
@@ -621,7 +615,7 @@ impl CaptureManager {
         // whenever one of them (re)started. The daemon's own command line
         // never contains the FIFO path, so this cannot match the daemon.
         let killed_helper = Command::new("pkill")
-            .args(["-f", &format!("evdi_helper .*--capture-fifo {}( |$)", fifo)])
+            .args(["-f", &format!("(evdi|hypr)_helper .*--capture-fifo {}( |$)", fifo)])
             .status()
             .await
             .map(|s| s.success())
@@ -677,13 +671,17 @@ impl CaptureManager {
         if let Some(card) = self.config.card {
             cmd.args(["--card", &card.to_string()]);
         }
+        if self.config.backend == crate::vdisplay::Backend::Headless {
+            cmd.args(["--position", self.config.position.as_str()]);
+        }
 
+        let helper_name = self.helper_label();
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().context("Failed to spawn evdi-helper")?;
+        let mut child = cmd.spawn().with_context(|| format!("Failed to spawn {}", helper_name))?;
 
         let stdout = child
             .stdout
@@ -704,10 +702,10 @@ impl CaptureManager {
                     }
                 }
                 Ok(None) => {
-                    anyhow::bail!("evdi-helper exited prematurely");
+                    anyhow::bail!("{} exited prematurely", helper_name);
                 }
                 Err(e) => {
-                    anyhow::bail!("evdi-helper stdout error: {}", e);
+                    anyhow::bail!("{} stdout error: {}", helper_name, e);
                 }
             }
         }
@@ -1055,7 +1053,7 @@ impl CaptureManager {
                         s.width, s.height, s.fps, s.width_mm, s.height_mm
                     );
                     if let Some(mut h) = self.helper_child.take() {
-                        let _ = h.start_kill();
+                        Self::terminate(&mut h, self.helper_label()).await;
                     }
                     // Give the compositor a moment to process the unplug
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1081,12 +1079,12 @@ impl CaptureManager {
             // while a tablet is attached makes the virtual monitor appear and
             // disappear exactly like a cable being plugged in and out.
             if !*display_rx.borrow() {
-                if let Some(mut h) = self.helper_child.take() {
-                    info!("No tablet is a screen — disconnecting the virtual display");
-                    let _ = h.start_kill();
-                }
                 if let Some(mut e) = self.encoder_child.take() {
                     let _ = e.start_kill();
+                }
+                if let Some(mut h) = self.helper_child.take() {
+                    info!("No tablet is a screen — disconnecting the virtual display");
+                    Self::terminate(&mut h, self.helper_label()).await;
                 }
                 encoder_mode = None;
                 tokio::select! {
@@ -1108,7 +1106,7 @@ impl CaptureManager {
                     // forever. Retrying is right for a transient failure and
                     // useless for a permissions problem, and the two look
                     // identical from here without asking.
-                    if !explained_evdi {
+                    if !explained_evdi && self.config.backend == crate::vdisplay::Backend::Evdi {
                         if let Some(reason) = evdi_setup_problem() {
                             explained_evdi = true;
                             error!("{}", reason);
@@ -1164,7 +1162,7 @@ impl CaptureManager {
                 if let Err(e) = self.start_encoder().await {
                     error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
                     if let Some(mut h) = self.helper_child.take() {
-                        let _ = h.start_kill();
+                        Self::terminate(&mut h, self.helper_label()).await;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
@@ -1347,14 +1345,16 @@ impl CaptureManager {
 
             // Clean up and retry. On a settings or mode change, keep the helper
             // alive (an fps/resolution change is handled at the top of the loop)
-            // so the virtual display doesn't flicker off.
-            if !settings_changed && !mode_changed {
-                if let Some(mut h) = self.helper_child.take() {
-                    let _ = h.start_kill();
-                }
-            }
+            // so the virtual display doesn't flicker off. Stop ffmpeg before
+            // signalling the helper so a full FIFO cannot stall its cleanup,
+            // and use SIGTERM so evdi_helper/hypr_helper can tear down cleanly.
             if let Some(mut e) = self.encoder_child.take() {
                 let _ = e.start_kill();
+            }
+            if !settings_changed && !mode_changed {
+                if let Some(mut h) = self.helper_child.take() {
+                    Self::terminate(&mut h, self.helper_label()).await;
+                }
             }
             encoder_mode = None;
             // Reset codec config so it gets re-extracted on restart
@@ -1489,6 +1489,13 @@ impl CaptureManager {
         }
     }
 
+    fn helper_label(&self) -> &'static str {
+        match self.config.backend {
+            crate::vdisplay::Backend::Evdi => "evdi_helper",
+            crate::vdisplay::Backend::Headless => "hypr_helper",
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
@@ -1515,7 +1522,7 @@ impl CaptureManager {
             Self::terminate(&mut child, "ffmpeg").await;
         }
         if let Some(mut child) = self.helper_child.take() {
-            Self::terminate(&mut child, "evdi_helper").await;
+            Self::terminate(&mut child, self.helper_label()).await;
         }
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
     }
