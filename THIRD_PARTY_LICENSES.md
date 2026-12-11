@@ -5,3 +5,5 @@
   a separate shared library. Source: https://github.com/DisplayLink/evdi
 - The evdi kernel module is not part of this project; it is installed from
   your distribution or built from the same upstream repository.
+- `host/hypr/wlr-screencopy-unstable-v1.xml` is copyright Simon Ser and
+  Andri Yngvason (wlroots / wlr-protocols) and licensed under the MIT License.
