@@ -451,9 +451,14 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
         }
     }
 
-    let mut pm_args: Vec<&str> = dev_args.iter().map(|s| s.as_str()).collect();
-    pm_args.extend_from_slice(&["shell", "pm", "list", "packages", "com.uscreen"]);
-    if let Some(out) = output_of("adb", &pm_args).await {
+    let user = match chosen {
+        Some(serial) => crate::current_android_user(serial).await,
+        None => None,
+    };
+    let mut pm_args: Vec<String> = dev_args.clone();
+    pm_args.extend(package_list_args(user));
+    let pm_refs: Vec<&str> = pm_args.iter().map(String::as_str).collect();
+    if let Some(out) = output_of("adb", &pm_refs).await {
         if out.contains("com.uscreen") {
             r.line(Level::Ok, "tablet app", "installed");
         } else {
@@ -1037,6 +1042,27 @@ fn hint_vaapi_hevc_latency(r: &mut Report, encoder: &str) {
     }
 }
 
+fn package_list_args(user: Option<u32>) -> Vec<String> {
+    match user {
+        Some(id) => vec![
+            "shell".into(),
+            "pm".into(),
+            "list".into(),
+            "packages".into(),
+            "--user".into(),
+            id.to_string(),
+            "com.uscreen".into(),
+        ],
+        None => vec![
+            "shell".into(),
+            "pm".into(),
+            "list".into(),
+            "packages".into(),
+            "com.uscreen".into(),
+        ],
+    }
+}
+
 fn recommended_hevc_encoder(configured: &str, has_nvidia: bool) -> &'static str {
     if configured.ends_with("_vaapi") || !has_nvidia {
         "hevc_vaapi"
@@ -1056,6 +1082,18 @@ mod tests {
         assert_eq!(kwin_version("kwin 6.8"), Some((6, 8, 0)));
         assert_eq!(kwin_version(""), None);
         assert_eq!(kwin_version("kwin"), None);
+    }
+
+    #[test]
+    fn package_list_args_use_numeric_user_or_fallback_unqualified() {
+        assert_eq!(
+            package_list_args(Some(10)),
+            vec!["shell", "pm", "list", "packages", "--user", "10", "com.uscreen"]
+        );
+        assert_eq!(
+            package_list_args(None),
+            vec!["shell", "pm", "list", "packages", "com.uscreen"]
+        );
     }
 
     #[test]

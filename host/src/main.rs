@@ -1492,6 +1492,43 @@ async fn app_running(serial: &str) -> Option<bool> {
     }
 }
 
+/// Resolve the foreground Android user to a numeric ID via `am get-current-user`.
+///
+/// Android 8.1 rejects `--user current` in `pm path` (requiring a numeric ID)
+/// and Android 9 looks up `USER_CURRENT` (-2) as a nonexistent user. Passing
+/// the resolved numeric user ID works across Android 8.1+ (minSdk 27) and
+/// detects apps installed only for a secondary foreground user; `None` lets
+/// callers fall back to the unqualified upstream probe.
+pub(crate) async fn current_android_user(serial: &str) -> Option<u32> {
+    let (code, text) = app_query(serial, &["am", "get-current-user"]).await?;
+    if code != 0 {
+        return None;
+    }
+    parse_android_user_id(&text)
+}
+
+/// Parse the numeric Android user ID printed by `am get-current-user`.
+/// Accepts only a plain non-negative decimal integer (after trimming); any
+/// warning text, sign, or non-numeric reply returns `None`.
+pub(crate) fn parse_android_user_id(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok()
+}
+
+fn package_probe_command(user: Option<u32>) -> String {
+    match user {
+        Some(id) => format!(
+            "pm path --user {id} com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\""
+        ),
+        None => format!(
+            "pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\""
+        ),
+    }
+}
+
 /// Installed for automatic launch, visible for manual use. A failed query can
 /// leave a previous observation intact but cannot admit a new tablet.
 async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
@@ -1500,7 +1537,8 @@ async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
     }
     // Legacy ADB shells can report a successful client exit even if the remote
     // operation failed or its output was interrupted. Check Android's exit code.
-    let command = format!("pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"");
+    let user = current_android_user(serial).await;
+    let command = package_probe_command(user);
     let (code, text) = app_query(serial, &[&command]).await?;
     if code != 0 {
         return None;
@@ -2083,6 +2121,32 @@ mod tests {
         assert_eq!(tablets, ["left", "s5e", "right"]);
         assert_eq!(pick_device(&tablets, Some("s5e")).as_deref(), Some("s5e"));
         assert_eq!(pick_device(&tablets, None).as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn android_user_id_parsing_accepts_only_non_negative_integers() {
+        assert_eq!(parse_android_user_id("0\n"), Some(0));
+        assert_eq!(parse_android_user_id("10\r\n"), Some(10));
+        assert_eq!(parse_android_user_id("  12  "), Some(12));
+        for invalid in ["", "   ", "-1", "+0", "current", "10 extra", "0\nwarning", "99999999999999999999"] {
+            assert_eq!(parse_android_user_id(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn package_probe_command_uses_numeric_user_or_falls_back_unqualified() {
+        assert_eq!(
+            package_probe_command(Some(0)),
+            format!("pm path --user 0 com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
+        assert_eq!(
+            package_probe_command(Some(10)),
+            format!("pm path --user 10 com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
+        assert_eq!(
+            package_probe_command(None),
+            format!("pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
     }
 
     #[test]
