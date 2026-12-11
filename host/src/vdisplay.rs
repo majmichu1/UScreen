@@ -4,6 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[path = "../../shared/backend.rs"]
+mod shared_backend;
+pub use shared_backend::{
+    hyprland_active, hyprland_instance, resolve_backend, Backend, BackendPreference,
+};
+
 /// DRM card indices backed by the EVDI driver, read from sysfs.
 ///
 /// Matching on the connector name alone ("contains DVI") is not safe: a real
@@ -99,55 +105,6 @@ pub const HEADLESS_CARD_BASE: u32 = 1000;
 pub const HEADLESS_OUTPUT_PREFIX: &str = "USCREEN-";
 const HEADLESS_SLOTS: u32 = 4;
 
-/// User preference for which virtual-display backend to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum BackendPreference {
-    /// Use Hyprland headless outputs when running under Hyprland with no EVDI
-    /// cards and `hypr_helper` available; otherwise use EVDI.
-    #[default]
-    Auto,
-    /// Always use the EVDI kernel-module backend.
-    Evdi,
-    /// Always use Hyprland headless outputs via `hypr_helper`.
-    Headless,
-}
-
-impl BackendPreference {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "evdi" => Some(Self::Evdi),
-            "headless" => Some(Self::Headless),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Evdi => "evdi",
-            Self::Headless => "headless",
-        }
-    }
-}
-
-/// Concrete virtual-display backend selected for a daemon run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Backend {
-    #[default]
-    Evdi,
-    Headless,
-}
-
-impl Backend {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Evdi => "evdi",
-            Self::Headless => "headless",
-        }
-    }
-}
-
 /// Effective backend preference: CLI flag > `USCREEN_BACKEND` env > config file.
 /// Empty or unrecognised values fall through to the next source, then `Auto`.
 pub fn resolve_preference(
@@ -155,44 +112,14 @@ pub fn resolve_preference(
     env: Option<&str>,
     config: &str,
 ) -> BackendPreference {
-    if let Some(pref) = cli {
-        return pref;
-    }
-    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(pref) = BackendPreference::parse(raw) {
-            return pref;
-        }
+    let (pref, unknown_env) = shared_backend::resolve_preference_checked(cli, env, config);
+    if let Some(raw) = unknown_env {
         tracing::warn!(
             "Unknown USCREEN_BACKEND {:?} — expected auto, evdi, or headless; ignoring",
             raw
         );
     }
-    BackendPreference::parse(config).unwrap_or(BackendPreference::Auto)
-}
-
-/// Pick the active backend from the preference and host environment.
-///
-/// EVDI remains the default and fallback everywhere outside Hyprland, whenever
-/// EVDI devices already exist, or when `hypr_helper` is not installed. Under
-/// Hyprland with no EVDI devices (e.g. Secure Boot with kernel lockdown) and
-/// `hypr_helper` present, `Auto` picks Hyprland headless outputs automatically.
-pub fn resolve_backend(
-    pref: BackendPreference,
-    has_evdi_cards: bool,
-    hyprland_active: bool,
-    has_hypr_helper: bool,
-) -> Backend {
-    match pref {
-        BackendPreference::Evdi => Backend::Evdi,
-        BackendPreference::Headless => Backend::Headless,
-        BackendPreference::Auto => {
-            if !has_evdi_cards && hyprland_active && has_hypr_helper {
-                Backend::Headless
-            } else {
-                Backend::Evdi
-            }
-        }
-    }
+    pref
 }
 
 // Selected backend for the running daemon (0 = unset, 1 = Evdi, 2 = Headless).
@@ -270,55 +197,7 @@ pub fn output_names(card: Option<u32>) -> Vec<String> {
 /// resolved EVDI helper (covers `uscreen.service`'s `--helper .../evdi_helper`),
 /// then next to the current binary, standard install paths, and a dev checkout.
 pub fn find_hypr_helper(cli_helper: &Path, resolved_evdi: &Path) -> Option<PathBuf> {
-    if cli_helper
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.contains("hypr_helper"))
-        && cli_helper.exists()
-    {
-        return Some(cli_helper.canonicalize().unwrap_or_else(|_| cli_helper.to_path_buf()));
-    }
-
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut candidates: Vec<PathBuf> = vec![resolved_evdi.with_file_name("hypr_helper")];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("hypr_helper"));
-            if let Some(prefix) = dir.parent() {
-                candidates.push(prefix.join("lib/uscreen/hypr_helper"));
-                candidates.push(prefix.join("lib64/uscreen/hypr_helper"));
-                candidates.push(prefix.join("libexec/uscreen/hypr_helper"));
-            }
-        }
-    }
-    candidates.extend(
-        [
-            format!("{}/.local/bin/hypr_helper", home),
-            "/usr/lib/uscreen/hypr_helper".to_string(),
-            "/usr/lib64/uscreen/hypr_helper".to_string(),
-            "/usr/libexec/uscreen/hypr_helper".to_string(),
-            "/usr/local/lib/uscreen/hypr_helper".to_string(),
-            "host/hypr/hypr_helper".to_string(),
-        ]
-        .into_iter()
-        .map(PathBuf::from),
-    );
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent();
-        for _ in 0..5 {
-            if let Some(d) = dir {
-                candidates.push(d.join("host").join("hypr").join("hypr_helper"));
-                dir = d.parent();
-            } else {
-                break;
-            }
-        }
-    }
-
-    candidates
-        .into_iter()
-        .find(|p| p.exists())
-        .map(|p| p.canonicalize().unwrap_or(p))
+    shared_backend::find_hypr_helper(Some(cli_helper), Some(resolved_evdi))
 }
 
 #[cfg(test)]
