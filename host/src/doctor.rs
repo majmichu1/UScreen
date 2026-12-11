@@ -95,30 +95,48 @@ fn parse_pids(out: Option<String>) -> Vec<u32> {
         .collect()
 }
 
-fn check_modules(r: &mut Report) {
-    match std::fs::read_to_string("/sys/devices/evdi/count") {
-        Ok(text) => {
-            let count: i32 = text.trim().parse().unwrap_or(-1);
-            if count > 0 {
-                r.line(Level::Ok, "evdi module", &format!("{} device(s)", count));
-            } else {
-                r.line(Level::Fail, "evdi module", "loaded, but no device created");
-                r.hint("for this boot:   echo 1 | sudo tee /sys/devices/evdi/add");
-                // The one-shot write above does not survive a reboot, and
-                // initial_device_count is only read when the module loads —
-                // so writing the modprobe.d file is not enough on a machine
-                // where evdi is already resident. Both halves matter.
-                r.hint(
-                    "for every boot: echo 'options evdi initial_device_count=2' | sudo tee \
-                     /etc/modprobe.d/uscreen-evdi.conf && sudo modprobe -r evdi && sudo modprobe evdi",
-                );
+fn check_modules(r: &mut Report, backend: vdisplay::Backend, hypr_helper: Option<&Path>) {
+    match backend {
+        vdisplay::Backend::Headless => {
+            r.line(
+                Level::Ok,
+                "display backend",
+                "Hyprland headless (wlr-screencopy; evdi module not needed)",
+            );
+            match hypr_helper {
+                Some(p) => r.line(Level::Ok, "hypr_helper", &p.display().to_string()),
+                None => {
+                    r.line(Level::Fail, "hypr_helper", "not installed");
+                    r.hint("build it with `make build-hypr-helper` (needs wayland-scanner and wayland-client headers)");
+                }
             }
         }
-        Err(_) => {
-            r.line(Level::Fail, "evdi module", "not loaded");
-            r.hint("install evdi-dkms (on Arch it is in the AUR: yay -S evdi-dkms), then: sudo modprobe evdi");
-            r.hint("sudo modprobe evdi   (install evdi-dkms if that fails)");
-        }
+        vdisplay::Backend::Evdi => match std::fs::read_to_string("/sys/devices/evdi/count") {
+            Ok(text) => {
+                let count: i32 = text.trim().parse().unwrap_or(-1);
+                if count > 0 {
+                    r.line(Level::Ok, "evdi module", &format!("{} device(s)", count));
+                } else {
+                    r.line(Level::Fail, "evdi module", "loaded, but no device created");
+                    r.hint("for this boot:   echo 1 | sudo tee /sys/devices/evdi/add");
+                    // The one-shot write above does not survive a reboot, and
+                    // initial_device_count is only read when the module loads —
+                    // so writing the modprobe.d file is not enough on a machine
+                    // where evdi is already resident. Both halves matter.
+                    r.hint(
+                        "for every boot: echo 'options evdi initial_device_count=2' | sudo tee \
+                         /etc/modprobe.d/uscreen-evdi.conf && sudo modprobe -r evdi && sudo modprobe evdi",
+                    );
+                }
+            }
+            Err(_) => {
+                r.line(Level::Fail, "evdi module", "not loaded");
+                r.hint("install evdi-dkms (on Arch it is in the AUR: yay -S evdi-dkms), then: sudo modprobe evdi");
+                if crate::hyprland::active() && hypr_helper.is_none() {
+                    r.hint("on Hyprland without evdi (e.g. Secure Boot), build hypr_helper with `make build-hypr-helper`");
+                }
+            }
+        },
     }
 
     let uinput = Path::new("/dev/uinput");
@@ -205,7 +223,8 @@ async fn check_tools(r: &mut Report, cfg: &FileConfig) {
 /// processes are writing/reading the same FIFO and every frame is corrupt.
 async fn check_processes(r: &mut Report) {
     let daemons = pids_exact("uscreen").await;
-    let helpers = pids_exact("evdi_helper").await;
+    let mut helpers = pids_exact("evdi_helper").await;
+    helpers.extend(pids_exact("hypr_helper").await);
     let encoders = pids_full(&format!("ffmpeg.*{}", fifo_path())).await;
 
     // The PID file is the daemon's single slot; anything running beside it is
@@ -265,17 +284,17 @@ async fn check_processes(r: &mut Report) {
     if let Some((fifo, pids)) = per_fifo.iter().find(|(_, p)| p.len() > 1) {
         r.line(
             Level::Fail,
-            "evdi_helper processes",
+            "capture helper processes",
             &format!("{} writing {}: {:?}", pids.len(), fifo, pids),
         );
-        r.hint("several writers interleave on the FIFO — torn frames: pkill -x evdi_helper");
+        r.hint("several writers interleave on the FIFO — torn frames: pkill -x evdi_helper; pkill -x hypr_helper");
     } else if helpers.len() == 1 && tracked.is_none() {
-        r.line(Level::Fail, "evdi_helper", "orphaned (no daemon owns it)");
-        r.hint("pkill -x evdi_helper");
+        r.line(Level::Fail, "capture helper", "orphaned (no daemon owns it)");
+        r.hint("pkill -x evdi_helper; pkill -x hypr_helper");
     } else {
         r.line(
             Level::Ok,
-            "evdi_helper processes",
+            "capture helper processes",
             &format!("{}", helpers.len()),
         );
     }
@@ -444,7 +463,42 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
-async fn check_virtual_display(r: &mut Report, cfg: &FileConfig) {
+async fn check_virtual_display(r: &mut Report, cfg: &FileConfig, backend: vdisplay::Backend) {
+    if backend == vdisplay::Backend::Headless {
+        if !crate::hyprland::active() {
+            r.line(Level::Fail, "Hyprland", "not running (required by headless backend)");
+            return;
+        }
+        let Some(monitors) = crate::hyprland::monitors().await else {
+            r.line(Level::Warn, "Hyprland", "hyprctl did not answer");
+            return;
+        };
+        let ours: Vec<_> = monitors
+            .iter()
+            .filter(|m| m.name.starts_with(vdisplay::HEADLESS_OUTPUT_PREFIX))
+            .collect();
+        if ours.is_empty() {
+            r.line(
+                Level::Ok,
+                "Hyprland headless",
+                "no output active (created while a tablet is streaming)",
+            );
+        } else {
+            for m in ours {
+                if m.is_on() {
+                    r.line(
+                        Level::Ok,
+                        "Hyprland output",
+                        &format!("{} at {}x{}, scale {}", m.name, m.width, m.height, m.scale),
+                    );
+                } else {
+                    r.line(Level::Warn, "Hyprland output", &format!("{} is off (0x0)", m.name));
+                }
+            }
+        }
+        return;
+    }
+
     let connectors = vdisplay::evdi_connectors();
     if connectors.is_empty() {
         r.line(Level::Fail, "EVDI connector", "none found in sysfs");
@@ -794,7 +848,7 @@ async fn check_version(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
-fn check_config(r: &mut Report, cfg: &FileConfig) {
+fn check_config(r: &mut Report, cfg: &FileConfig, backend: vdisplay::Backend) {
     let path = config::config_path();
     // `cfg` has already been clamped, so compare against the raw file too: a
     // stale 200 Mbps on disk is worth reporting even though the daemon would
@@ -803,19 +857,28 @@ fn check_config(r: &mut Report, cfg: &FileConfig) {
         .ok()
         .and_then(|t| toml::from_str(&t).ok());
     r.line(Level::Ok, "config file", &format!("{}", path.display()));
-    let cards = crate::vdisplay::evdi_cards().len();
+    r.line(
+        Level::Ok,
+        "backend",
+        &format!("{} (resolved: {})", cfg.backend, backend.label()),
+    );
+    let cards = crate::vdisplay::display_cards_for(backend).len();
+    let card_label = match backend {
+        vdisplay::Backend::Headless => "Hyprland headless slots",
+        vdisplay::Backend::Evdi => "EVDI devices",
+    };
     let slots = cfg.max_tablets.capacity(cards, cfg.video_port, cfg.input_port);
     match cfg.max_tablets {
         config::TabletLimit::Auto => {
-            r.line(Level::Ok, "tablet slots", &format!("automatic, up to {slots} (EVDI devices: {cards})"));
+            r.line(Level::Ok, "tablet slots", &format!("automatic, up to {slots} ({card_label}: {cards})"));
         }
         config::TabletLimit::Fixed(limit) if limit > slots => {
             r.line(
                 Level::Warn,
                 "tablet slots",
-                &format!("{limit} requested, {slots} usable (EVDI devices: {cards})"),
+                &format!("{limit} requested, {slots} usable ({card_label}: {cards})"),
             );
-            if limit as usize > cards {
+            if backend == vdisplay::Backend::Evdi && limit as usize > cards {
                 r.hint(&format!(
                     "for this boot: echo 1 | sudo tee /sys/devices/evdi/add (repeat {} time(s)); \
                      for every boot: initial_device_count={limit} in /etc/modprobe.d/uscreen-evdi.conf",
@@ -824,7 +887,7 @@ fn check_config(r: &mut Report, cfg: &FileConfig) {
             }
         }
         config::TabletLimit::Fixed(limit) if limit > 1 => {
-            r.line(Level::Ok, "tablet slots", &format!("{slots} (EVDI devices: {cards})"));
+            r.line(Level::Ok, "tablet slots", &format!("{slots} ({card_label}: {cards})"));
         }
         config::TabletLimit::Fixed(_) => {}
     }
@@ -894,16 +957,26 @@ fn check_config(r: &mut Report, cfg: &FileConfig) {
     );
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run(cli_backend: Option<vdisplay::BackendPreference>, cli_helper: &Path) -> Result<()> {
     println!("=== uscreen doctor ===");
 
     let mut r = Report::new();
     // Loaded once: every load logs a warning when it clamps a stale value, and
     // repeating that between report sections buries the report itself.
     let cfg = FileConfig::load();
+    let evdi_helper = crate::find_helper(cli_helper);
+    let hypr_helper = vdisplay::find_hypr_helper(cli_helper, &evdi_helper);
+    let backend_env = std::env::var("USCREEN_BACKEND").ok();
+    let pref = vdisplay::resolve_preference(cli_backend, backend_env.as_deref(), &cfg.backend);
+    let backend = vdisplay::resolve_backend(
+        pref,
+        !vdisplay::evdi_cards().is_empty(),
+        crate::hyprland::active(),
+        hypr_helper.is_some(),
+    );
 
     section("Kernel modules");
-    check_modules(&mut r);
+    check_modules(&mut r, backend, hypr_helper.as_deref());
 
     section("Tools");
     check_tools(&mut r, &cfg).await;
@@ -915,7 +988,7 @@ pub async fn run() -> Result<()> {
     check_tablet(&mut r, &cfg).await;
 
     section("Virtual display");
-    check_virtual_display(&mut r, &cfg).await;
+    check_virtual_display(&mut r, &cfg, backend).await;
 
     section("Autostart");
     check_autostart(&mut r).await;
@@ -928,7 +1001,7 @@ pub async fn run() -> Result<()> {
 
     section("Configuration");
     check_version(&mut r, &cfg).await;
-    check_config(&mut r, &cfg);
+    check_config(&mut r, &cfg, backend);
 
     println!();
     if r.failures > 0 {

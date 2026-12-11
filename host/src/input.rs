@@ -999,16 +999,11 @@ async fn map_devices_on_hyprland(
     ident: &DeviceIdentity,
     card: Option<u32>,
 ) -> Option<String> {
-    let connectors = crate::vdisplay::evdi_connectors();
     let output = if pen_only {
-        let all: Vec<String> = connectors.into_iter().map(|c| c.name).collect();
+        let all = crate::vdisplay::output_names(None);
         crate::hyprland::primary_output(&all).await
     } else {
-        let mine: Vec<String> = connectors
-            .into_iter()
-            .filter(|c| card.is_none_or(|want| c.card == want))
-            .map(|c| c.name)
-            .collect();
+        let mine = crate::vdisplay::output_names(card);
         crate::hyprland::wait_on(&mine, std::time::Duration::from_secs(10)).await
     };
     let Some(output) = output else {

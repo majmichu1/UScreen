@@ -37,6 +37,8 @@ struct FileConfig {
     /// setup on every save.
     wifi_address: String,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
+    backend: String,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
     adb_transport: String,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
     vaapi_device: String,
@@ -69,6 +71,7 @@ impl Default for FileConfig {
             check_updates: true,
             max_tablets: TabletLimit::Auto,
             wifi_address: String::new(),
+            backend: "auto".into(),
             adb_transport: "auto".into(),
             vaapi_device: String::new(),
             tablets: toml::value::Table::new(),
@@ -1058,12 +1061,14 @@ mod tests {
             ("\"auto\"", toml::Value::String("auto".into())),
             ("3", toml::Value::Integer(3)),
         ] {
-            let source = format!("max_tablets = {mode}\nencoder = \"libx264\"\nfps = 30\n");
+            let source = format!("max_tablets = {mode}\nbackend = \"headless\"\nencoder = \"libx264\"\nfps = 30\n");
             let mut config: FileConfig = toml::from_str(&source).unwrap();
             assert_eq!(config.encoder, "libx264");
+            assert_eq!(config.backend, "headless");
             config.fps = 45;
             let saved = toml::Value::try_from(config).unwrap();
             assert_eq!(saved["max_tablets"], expected);
+            assert_eq!(saved["backend"], toml::Value::String("headless".into()));
             assert_eq!(saved["fps"].as_integer(), Some(45));
         }
     }

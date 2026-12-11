@@ -28,6 +28,23 @@ use tokio::signal;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendArg {
+    Auto,
+    Evdi,
+    Headless,
+}
+
+impl From<BackendArg> for vdisplay::BackendPreference {
+    fn from(arg: BackendArg) -> Self {
+        match arg {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Evdi => Self::Evdi,
+            BackendArg::Headless => Self::Headless,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "uscreen",
@@ -40,6 +57,11 @@ struct Cli {
 
     #[arg(long = "display")]
     display: Option<String>,
+
+    /// Virtual-display backend: auto (default: Hyprland headless when running
+    /// under Hyprland without EVDI, otherwise EVDI), evdi, or headless.
+    #[arg(long = "backend", value_enum)]
+    backend: Option<BackendArg>,
 
     /// Explicit EDID override. By default an EDID is generated at runtime
     /// for the configured (or tablet-reported) resolution.
@@ -134,7 +156,7 @@ async fn main() -> Result<()> {
         Some(Commands::Status) => show_status().await?,
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
-        Some(Commands::Doctor) => doctor::run().await?,
+        Some(Commands::Doctor) => doctor::run(cli.backend.map(Into::into), &cli.helper).await?,
         Some(Commands::CheckEncoder { encoder, vaapi_device, ten_bit }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
             if encoder.contains("vaapi") {
@@ -245,11 +267,53 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let quality = cli.quality.unwrap_or(file_cfg.quality);
     let stream_scale = cli.stream_scale.unwrap_or(file_cfg.stream_scale);
     let pen_only = cli.pen_only || file_cfg.pen_only;
-    let evdi_cards = vdisplay::evdi_cards();
+    let evdi_helper_path = find_helper(&cli.helper);
+    let hypr_helper_path = vdisplay::find_hypr_helper(&cli.helper, &evdi_helper_path);
+    let backend_env = std::env::var("USCREEN_BACKEND").ok();
+    let backend_pref = vdisplay::resolve_preference(
+        cli.backend.map(Into::into),
+        backend_env.as_deref(),
+        &file_cfg.backend,
+    );
+    let evdi_cards_present = vdisplay::evdi_cards();
+    let hypr_active = hyprland::active();
+    let backend = vdisplay::resolve_backend(
+        backend_pref,
+        !evdi_cards_present.is_empty(),
+        hypr_active,
+        hypr_helper_path.is_some(),
+    );
+    if backend_pref == vdisplay::BackendPreference::Auto
+        && evdi_cards_present.is_empty()
+        && hypr_active
+        && hypr_helper_path.is_none()
+    {
+        warn!(
+            "No EVDI device on Hyprland and hypr_helper was not found; falling back to EVDI \
+             (build hypr_helper with `make build-hypr-helper` to run without the evdi module)"
+        );
+    }
+    let helper_path = match backend {
+        vdisplay::Backend::Headless => {
+            let p = hypr_helper_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Hyprland headless backend requested, but hypr_helper was not found. \
+                     Build it with `make build-hypr-helper` (or pass `--helper /path/to/hypr_helper`), \
+                     or switch to `--backend evdi`."
+                )
+            })?;
+            info!("Using Hyprland headless backend via {}", p.display());
+            p
+        }
+        vdisplay::Backend::Evdi => evdi_helper_path,
+    };
+    vdisplay::set_active_backend(backend);
+    let evdi_cards = vdisplay::display_cards_for(backend);
     let slot_count = file_cfg.max_tablets.capacity(evdi_cards.len(), video_port, input_port);
 
     let cap_config = capture::CaptureConfig {
-        helper_path: find_helper(&cli.helper),
+        helper_path: helper_path.clone(),
+        backend,
         edid_path: cli.edid.clone(),
         encoder: encoder.clone(),
         fps,
@@ -511,7 +575,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         slot_count,
         evdi_cards,
         cap_template: capture::CaptureConfig {
-            helper_path: find_helper(&cli.helper),
+            helper_path: helper_path.clone(),
+            backend,
             edid_path: None,
             encoder: encoder.clone(),
             fps,
@@ -883,7 +948,15 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         instance + 1,
         video_port,
         input_port,
-        cfg.card.map(|c| format!(", EVDI card{}", c)).unwrap_or_default()
+        cfg.card
+            .map(|c| {
+                if vdisplay::is_headless_card(c) {
+                    format!(", headless output {}", vdisplay::headless_name(c))
+                } else {
+                    format!(", EVDI card{}", c)
+                }
+            })
+            .unwrap_or_default()
     );
     Some(ExtraSession {
         instance,
@@ -1961,6 +2034,21 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_setting_defaults_to_auto_and_sanitizes_unknown_values() {
+        for (source, expected) in [
+            ("", "auto"),
+            ("backend = \"evdi\"", "evdi"),
+            ("backend = \"headless\"", "headless"),
+            ("backend = \"HEADLESS\"", "headless"),
+            ("backend = \"unknown\"", "auto"),
+        ] {
+            let mut config: config::FileConfig = toml::from_str(source).unwrap();
+            config.sanitize();
+            assert_eq!(config.backend, expected, "source: {source}");
+        }
+    }
 
     #[test]
     fn automatic_tablet_limit_is_default_and_numbers_round_trip() {
