@@ -194,9 +194,14 @@ display settings. Graphics-tablet mode is a separate, non-display mode.
 proper tablet device.
 
 **Does it work on Bazzite / KDE Wayland?** That is the reference setup.
-Hyprland is handled through `hyprctl` since 1.2.7, and GNOME (Wayland) and X11
-get pen and touch mapping from 1.2.8 (not yet confirmed on real hardware).
-Other desktops get the display and the stream; mapping is manual there.
+Hyprland is handled through `hyprctl` since 1.2.7, and can also run without the
+`evdi` kernel module (e.g. under Secure Boot lockdown) using Hyprland headless
+outputs and `wlr-screencopy` (`hypr_helper`, chosen automatically on Hyprland
+when no EVDI device is present, or via `--backend headless`,
+`backend = "headless"`, or `USCREEN_BACKEND=headless`; EVDI remains the default
+and fallback). GNOME (Wayland) and X11 get pen and touch mapping from 1.2.8
+(not yet confirmed on real hardware). Other desktops get the display and the
+stream; mapping is manual there.
 
 **Does it need a dummy HDMI plug?** No.
 
