@@ -9,43 +9,16 @@
 //! user's config: a monitor rule of their own for the output always wins,
 //! because the output is only touched when Hyprland left it switched off.
 
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use tracing::{info, warn};
 
 /// The instance signature `hyprctl` needs, for a Hyprland that is running.
-///
-/// A systemd user service does not always inherit
-/// `HYPRLAND_INSTANCE_SIGNATURE` (only when the session exports its
-/// environment to systemd), so the newest instance directory under the
-/// runtime dir is the fallback — the same place `hyprctl` looks. Either way
-/// the socket has to accept a connection: a crashed Hyprland leaves its
-/// directory behind, and the user manager can keep an old session's variable
-/// into a later Plasma login, and neither must turn a KDE machine into a
-/// Hyprland one.
 pub fn instance() -> Option<String> {
-    let dir = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").ok()?).join("hypr");
-    let live = |sig: &str| UnixStream::connect(dir.join(sig).join(".socket.sock")).is_ok();
-    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
-        if !sig.is_empty() && live(&sig) {
-            return Some(sig);
-        }
-    }
-    let mut found: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
-            Some((modified, e.file_name().to_string_lossy().into_owned()))
-        })
-        .collect();
-    found.sort();
-    found.into_iter().rev().map(|(_, sig)| sig).find(|sig| live(sig))
+    crate::vdisplay::hyprland_instance()
 }
 
 /// Whether this is a Hyprland session we can talk to.
 pub fn active() -> bool {
-    instance().is_some()
+    crate::vdisplay::hyprland_active()
 }
 
 async fn hyprctl(args: &[&str]) -> Option<String> {
@@ -68,6 +41,20 @@ async fn keyword(key: &str, value: &str) -> bool {
             true
         }
         Some(reply) => {
+            // Hyprland with a Lua config (0.55+) refuses `keyword`; the same
+            // rule goes through `hyprctl eval` there.
+            if let Some(lua) = lua_rule(key, value) {
+                return match hyprctl(&["eval", &lua]).await {
+                    Some(r) if r == "ok" => {
+                        info!("hyprctl eval {}: ok", lua);
+                        true
+                    }
+                    other => {
+                        warn!("hyprctl keyword {} {}: {}; eval {}: {:?}", key, value, reply, lua, other);
+                        false
+                    }
+                };
+            }
             warn!("hyprctl keyword {} {}: {}", key, value, reply);
             false
         }
@@ -76,6 +63,35 @@ async fn keyword(key: &str, value: &str) -> bool {
             false
         }
     }
+}
+
+/// The Lua-config spelling of the keywords this module issues, if it has one.
+fn lua_rule(key: &str, value: &str) -> Option<String> {
+    let q = |s: &str| {
+        format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
+    };
+    if key == "monitor" {
+        let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+        return match parts.as_slice() {
+            [name, "disable"] => Some(format!("hl.monitor({{ output = {}, disabled = true }})", q(name))),
+            [name, mode, pos, scale] => {
+                let scale = scale.parse::<f64>().ok().filter(|s| s.is_finite())?;
+                Some(format!(
+                    "hl.monitor({{ output = {}, mode = {}, position = {}, scale = {} }})",
+                    q(name), q(mode), q(pos), scale
+                ))
+            }
+            _ => None,
+        };
+    }
+    let dev = key.strip_prefix("device[")?.strip_suffix("]:output")?;
+    Some(format!("hl.device({{ name = {}, output = {} }})", q(dev), q(value)))
 }
 
 #[derive(Debug, Clone)]
@@ -203,14 +219,21 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         );
         return;
     }
-    warn!("The EVDI output did not appear in `hyprctl monitors` within 3s");
+    warn!("The virtual output did not appear in `hyprctl monitors` within 3s");
 }
 
 /// Switch the output off so Hyprland moves its workspaces back to the real
 /// screens. The rule replaces ours, and the next `enable_output` replaces it.
 pub async fn disable_output(names: &[String]) {
     let Some(all) = monitors().await else { return };
-    for mon in all.iter().filter(|m| names.contains(&m.name) && m.is_on()) {
+    // Headless outputs belong to hypr_helper, which removes them when it exits.
+    // Disabling one here first leaves Hyprland unable to remove it, and a
+    // monitor-profile daemon can switch it back on as a phantom screen.
+    for mon in all.iter().filter(|m| {
+        names.contains(&m.name)
+            && m.is_on()
+            && !m.name.starts_with(crate::vdisplay::HEADLESS_OUTPUT_PREFIX)
+    }) {
         info!("Disabling Hyprland output {}", mon.name);
         keyword("monitor", &format!("{},disable", mon.name)).await;
     }
@@ -290,6 +313,22 @@ pub async fn output_area(output: &str) -> Option<(f64, f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords_have_lua_spellings() {
+        assert_eq!(
+            lua_rule("monitor", "USCREEN-1,preferred,auto-right,2").unwrap(),
+            r#"hl.monitor({ output = "USCREEN-1", mode = "preferred", position = "auto-right", scale = 2 })"#
+        );
+        assert_eq!(lua_rule("monitor", "DVI-I-1,disable").unwrap(), r#"hl.monitor({ output = "DVI-I-1", disabled = true })"#);
+        assert_eq!(
+            lua_rule("device[uscreen-pen]:output", "USCREEN-1").unwrap(),
+            r#"hl.device({ name = "uscreen-pen", output = "USCREEN-1" })"#
+        );
+        assert!(lua_rule("device:uscreen-pen:output", "x").is_none());
+        assert!(lua_rule("monitor", "USCREEN-1,preferred,auto-right,NaN").is_none());
+        assert!(lua_rule("monitor", "USCREEN-1,preferred,auto-right,inf").is_none());
+    }
 
     #[test]
     fn device_keys_match_hyprctl_devices() {

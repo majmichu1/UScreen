@@ -1,4 +1,4 @@
-.PHONY: all build build-helper install clean run android adb edid status stop list dist setup-system publish release-metadata
+.PHONY: all build build-helper build-hypr-helper install clean run android adb edid status stop list dist setup-system publish release-metadata
 
 VERSION = 1.2.19
 
@@ -15,19 +15,57 @@ build-helper:
 	$(CC) -O3 -o host/evdi/evdi_helper host/evdi/evdi_helper.c -levdi -lpthread -Ihost/evdi
 	@echo "✓ EVDI helper: host/evdi/evdi_helper"
 
-build: build-helper
+# Hyprland headless-output helper: no kernel module, needs wayland-client.
+# Uses system wlr-protocols XML when installed (or WLR_SCREENCOPY_XML if set),
+# falling back to the vendored copy in host/hypr/.
+HYPR_PROTO = host/hypr/wlr-screencopy-unstable-v1
+build-hypr-helper:
+	@set -e; \
+	xml="$(WLR_SCREENCOPY_XML)"; \
+	if [ -z "$$xml" ]; then \
+		dir="$$(pkg-config --variable=pkgdatadir wlr-protocols 2>/dev/null || true)"; \
+		if [ -n "$$dir" ] && [ -f "$$dir/unstable/wlr-screencopy-unstable-v1.xml" ]; then \
+			xml="$$dir/unstable/wlr-screencopy-unstable-v1.xml"; \
+		else \
+			xml="$(HYPR_PROTO).xml"; \
+		fi; \
+	fi; \
+	wayland-scanner client-header "$$xml" $(HYPR_PROTO)-client-protocol.h; \
+	wayland-scanner private-code "$$xml" $(HYPR_PROTO)-protocol.c
+	$(CC) -O3 -Wall -Wextra -o host/hypr/hypr_helper host/hypr/hypr_helper.c $(HYPR_PROTO)-protocol.c -Ihost/hypr $$(pkg-config --cflags --libs wayland-client) -lpthread
+	@echo "✓ Hyprland helper: host/hypr/hypr_helper"
+
+build:
+	@built=0; \
+	if printf 'int main(void){return 0;}\n' | $(CC) -x c - -levdi -o /dev/null 2>/dev/null; then \
+		$(MAKE) build-helper || exit 1; \
+		built=1; \
+	else \
+		echo "Skipping evdi_helper (libevdi not installed)"; \
+	fi; \
+	if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client 2>/dev/null; then \
+		$(MAKE) build-hypr-helper || exit 1; \
+		built=1; \
+	else \
+		echo "Skipping hypr_helper (wayland-scanner or wayland-client not installed)"; \
+	fi; \
+	if [ "$$built" = "0" ]; then \
+		echo "Error: neither libevdi nor wayland-scanner/wayland-client is installed; cannot build a capture helper." >&2; \
+		exit 1; \
+	fi
 	$(CARGO) build --release
 	@echo "✓ Binaries: $(PWD)/target/release/uscreen and uscreen-gui"
 
 install: build edid
 	mkdir -p $(BIN_DIR) $(DATA_DIR)/edid
 	# rm first: cp into a running binary fails with "text file busy"
-	rm -f $(BIN_DIR)/uscreen $(BIN_DIR)/uscreen-gui $(BIN_DIR)/evdi_helper
+	rm -f $(BIN_DIR)/uscreen $(BIN_DIR)/uscreen-gui $(BIN_DIR)/evdi_helper $(BIN_DIR)/hypr_helper
 	cp target/release/uscreen $(BIN_DIR)/uscreen
 	cp target/release/uscreen-gui $(BIN_DIR)/uscreen-gui
-	cp host/evdi/evdi_helper $(BIN_DIR)/evdi_helper
+	if [ -x host/evdi/evdi_helper ]; then cp host/evdi/evdi_helper $(BIN_DIR)/evdi_helper; fi
+	if [ -x host/hypr/hypr_helper ]; then cp host/hypr/hypr_helper $(BIN_DIR)/hypr_helper; fi
 	cp edid/s9ultra.bin $(DATA_DIR)/edid/
-	@echo "✓ Installed to $(BIN_DIR)/uscreen, $(BIN_DIR)/uscreen-gui and $(BIN_DIR)/evdi_helper"
+	@echo "✓ Installed to $(BIN_DIR)/"
 	mkdir -p ${HOME}/.local/share/applications
 	cp scripts/uscreen.desktop ${HOME}/.local/share/applications/ 2>/dev/null || true
 	mkdir -p ${HOME}/.local/share/icons/hicolor/scalable/apps
@@ -109,7 +147,9 @@ dist:
 dist-local: build
 	rm -rf dist/uscreen-$(VERSION)
 	mkdir -p dist/uscreen-$(VERSION)/bin dist/uscreen-$(VERSION)/scripts dist/uscreen-$(VERSION)/packaging
-	cp target/release/uscreen target/release/uscreen-gui host/evdi/evdi_helper dist/uscreen-$(VERSION)/bin/
+	cp target/release/uscreen target/release/uscreen-gui dist/uscreen-$(VERSION)/bin/
+	if [ -x host/evdi/evdi_helper ]; then cp host/evdi/evdi_helper dist/uscreen-$(VERSION)/bin/; fi
+	if [ -x host/hypr/hypr_helper ]; then cp host/hypr/hypr_helper dist/uscreen-$(VERSION)/bin/; fi
 	cp scripts/install.sh scripts/uscreen.desktop scripts/uscreen.service dist/uscreen-$(VERSION)/scripts/
 	cp packaging/uscreen-evdi.conf packaging/uscreen-modules.conf packaging/uscreen.service packaging/60-uscreen-uinput.rules dist/uscreen-$(VERSION)/packaging/
 	mkdir -p dist/uscreen-$(VERSION)/packaging/icons && cp packaging/icons/uscreen.svg packaging/icons/uscreen-pen.svg dist/uscreen-$(VERSION)/packaging/icons/
@@ -120,6 +160,6 @@ dist-local: build
 
 clean:
 	cd host && $(CARGO) clean
-	rm -f host/evdi/evdi_helper
+	rm -f host/evdi/evdi_helper host/hypr/hypr_helper $(HYPR_PROTO)-protocol.c $(HYPR_PROTO)-client-protocol.h
 	rm -rf dist
 	@echo "✓ Cleaned"
