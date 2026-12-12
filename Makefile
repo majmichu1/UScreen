@@ -16,10 +16,22 @@ build-helper:
 	@echo "✓ EVDI helper: host/evdi/evdi_helper"
 
 # Hyprland headless-output helper: no kernel module, needs wayland-client.
+# Uses system wlr-protocols XML when installed (or WLR_SCREENCOPY_XML if set),
+# falling back to the vendored copy in host/hypr/.
 HYPR_PROTO = host/hypr/wlr-screencopy-unstable-v1
 build-hypr-helper:
-	wayland-scanner client-header $(HYPR_PROTO).xml $(HYPR_PROTO)-client-protocol.h
-	wayland-scanner private-code $(HYPR_PROTO).xml $(HYPR_PROTO)-protocol.c
+	@set -e; \
+	xml="$(WLR_SCREENCOPY_XML)"; \
+	if [ -z "$$xml" ]; then \
+		dir="$$(pkg-config --variable=pkgdatadir wlr-protocols 2>/dev/null || true)"; \
+		if [ -n "$$dir" ] && [ -f "$$dir/unstable/wlr-screencopy-unstable-v1.xml" ]; then \
+			xml="$$dir/unstable/wlr-screencopy-unstable-v1.xml"; \
+		else \
+			xml="$(HYPR_PROTO).xml"; \
+		fi; \
+	fi; \
+	wayland-scanner client-header "$$xml" $(HYPR_PROTO)-client-protocol.h; \
+	wayland-scanner private-code "$$xml" $(HYPR_PROTO)-protocol.c
 	$(CC) -O3 -Wall -Wextra -o host/hypr/hypr_helper host/hypr/hypr_helper.c $(HYPR_PROTO)-protocol.c -Ihost/hypr $$(pkg-config --cflags --libs wayland-client) -lpthread
 	@echo "✓ Hyprland helper: host/hypr/hypr_helper"
 
