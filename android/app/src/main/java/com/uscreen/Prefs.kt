@@ -83,6 +83,11 @@ class Prefs(context: Context) {
         get() = sp.getInt("orientation", ORIENTATION_AUTO)
         set(v) = sp.edit().putInt("orientation", v).apply()
 
+    /** Keep the video surface out of the display cutout (notch / camera hole). */
+    var avoidCutout: Boolean
+        get() = sp.getBoolean("avoid_cutout", false)
+        set(v) = sp.edit().putBoolean("avoid_cutout", v).apply()
+
     /**
      * The daemon's session token, delivered as an intent extra when it
      * launches the app over adb. Kept so a relaunch by hand within the same

@@ -14,6 +14,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -42,6 +44,8 @@ class MainActivity : ComponentActivity() {
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
+    private var activeSurfaceView: SurfaceView? = null
+    private var pendingAreaReport: Runnable? = null
     private lateinit var prefs: Prefs
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
         prefs = Prefs(this)
         applyOrientation()
+        applyCutoutMode()
         videoReceiver = VideoReceiver()
         touchCapture = TouchCapture().also {
             it.setTouchEnabled(prefs.touchEnabled)
@@ -108,28 +113,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Report the real screen size (landscape-oriented) so the host can
-        // size the virtual display to match this tablet exactly.
-        @Suppress("DEPRECATION")
-        val size = android.graphics.Point().also {
-            windowManager.defaultDisplay.getRealSize(it)
-        }
-        if (size.x > 0 && size.y > 0) {
-            val w = maxOf(size.x, size.y)
-            val h = minOf(size.x, size.y)
-            // Physical size too: the host puts it in the EDID, and the desktop
-            // derives its DPI — and therefore its default scale — from that.
-            // Paired long-edge-to-long-edge so it matches the w/h above
-            // regardless of the panel's natural orientation.
-            val dm = resources.displayMetrics
-            val mmA = if (dm.xdpi > 1f) size.x / dm.xdpi * 25.4f else 0f
-            val mmB = if (dm.ydpi > 1f) size.y / dm.ydpi * 25.4f else 0f
-            val wMm = maxOf(mmA, mmB).roundToInt()
-            val hMm = minOf(mmA, mmB).roundToInt()
-            touchCapture?.setNativeResolution(w, h, wMm, hMm)
-            videoReceiver?.formatWidth = w
-            videoReceiver?.formatHeight = h
-        }
+        // Keep full-panel dimensions as a decoder hint; when avoidCutout is on,
+        // wait until the padded SurfaceView settles before reporting to the host.
+        reportDisplayArea(sendToHost = !prefs.avoidCutout)
 
         setContent {
             UScreenTheme {
@@ -142,13 +128,35 @@ class MainActivity : ComponentActivity() {
                     touchCapture = touchCapture,
                     prefs = prefs,
                     onSurfaceReady = { surfaceView ->
+                        activeSurfaceView = surfaceView
                         videoReceiver?.setSurface(surfaceView)
                         touchCapture?.setSurfaceView(surfaceView)
+                        if (prefs.avoidCutout) {
+                            scheduleDisplayAreaReport(surfaceView.width, surfaceView.height)
+                        } else {
+                            reportDisplayArea(surfaceView.width, surfaceView.height, sendToHost = true)
+                        }
                     },
-                    onSurfaceDestroyed = { videoReceiver?.onSurfaceDestroyed() },
+                    onSurfaceDestroyed = {
+                        activeSurfaceView = null
+                        videoReceiver?.onSurfaceDestroyed()
+                    },
                     onOrientationChange = { choice ->
                         prefs.orientation = choice
                         applyOrientation()
+                    },
+                    onAvoidCutoutChange = { avoid ->
+                        prefs.avoidCutout = avoid
+                        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+                        pendingAreaReport = null
+                        applyCutoutMode()
+                        if (!avoid) {
+                            reportDisplayArea(sendToHost = true)
+                        } else {
+                            activeSurfaceView?.let { sv ->
+                                scheduleDisplayAreaReport(sv.width, sv.height)
+                            }
+                        }
                     }
                 )
             }
@@ -327,11 +335,79 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyCutoutMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode = if (prefs.avoidCutout) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            window.attributes = lp
+        }
+    }
+
+    private fun scheduleDisplayAreaReport(surfaceW: Int, surfaceH: Int) {
+        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+        val task = Runnable {
+            pendingAreaReport = null
+            reportDisplayArea(surfaceW, surfaceH, sendToHost = true)
+        }
+        pendingAreaReport = task
+        window.decorView.postDelayed(task, 150L)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun reportDisplayArea(
+        surfaceW: Int? = null,
+        surfaceH: Int? = null,
+        sendToHost: Boolean = true,
+    ) {
+        val size = android.graphics.Point().also {
+            windowManager.defaultDisplay.getRealSize(it)
+        }
+        val targetW = if (prefs.avoidCutout && surfaceW != null && surfaceW > 0 && surfaceH != null && surfaceH > 0) {
+            surfaceW
+        } else {
+            size.x
+        }
+        val targetH = if (prefs.avoidCutout && surfaceW != null && surfaceW > 0 && surfaceH != null && surfaceH > 0) {
+            surfaceH
+        } else {
+            size.y
+        }
+        val dm = resources.displayMetrics
+        val area = DisplayArea.forSurface(
+            surfaceW = targetW,
+            surfaceH = targetH,
+            realW = size.x,
+            realH = size.y,
+            xdpi = dm.xdpi,
+            ydpi = dm.ydpi,
+        ) ?: return
+        if (sendToHost) {
+            touchCapture?.setNativeResolution(area.width, area.height, area.widthMm, area.heightMm)
+        }
+        videoReceiver?.formatWidth = area.width
+        videoReceiver?.formatHeight = area.height
+    }
+
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
-        val w = window.decorView.width
-        val h = window.decorView.height
-        if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h) == true) {
-            return true
+        val sv = activeSurfaceView
+        if (sv != null && sv.width > 0 && sv.height > 0) {
+            val loc = IntArray(2)
+            sv.getLocationInWindow(loc)
+            if (touchCapture?.handleHoverEvent(
+                    event, sv.width, sv.height, loc[0].toFloat(), loc[1].toFloat()
+                ) == true) {
+                return true
+            }
+        } else {
+            val w = window.decorView.width
+            val h = window.decorView.height
+            if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h) == true) {
+                return true
+            }
         }
         return super.onGenericMotionEvent(event)
     }
@@ -372,6 +448,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        pendingAreaReport?.let { window.decorView.removeCallbacks(it) }
+        pendingAreaReport = null
         stopTiltListener()
         stopService(Intent(this, StreamingService::class.java))
     }
@@ -409,6 +487,7 @@ fun UScreenMain(
     videoReceiver: VideoReceiver? = null,
     touchCapture: TouchCapture? = null,
     onOrientationChange: (Int) -> Unit = {},
+    onAvoidCutoutChange: (Boolean) -> Unit = {},
     prefs: Prefs? = null,
 ) {
     var isConnected by remember { mutableStateOf(false) }
@@ -422,6 +501,7 @@ fun UScreenMain(
     var touchpadSpeedPct by remember { mutableStateOf(prefs?.touchpadSpeed ?: 100) }
     var blankInPenMode by remember { mutableStateOf(prefs?.blankPenOnly ?: true) }
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
+    var avoidCutout by remember { mutableStateOf(prefs?.avoidCutout ?: false) }
 
     val context = LocalContext.current
 
@@ -457,7 +537,12 @@ fun UScreenMain(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Video surface — fills entire screen
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (avoidCutout) Modifier.displayCutoutPadding() else Modifier)
+        ) {
+        // Video surface — fills entire safe area
         AndroidView(
             factory = { ctx ->
                 SurfaceView(ctx).apply {
@@ -649,6 +734,11 @@ fun UScreenMain(
                     orientationChoice = it
                     onOrientationChange(it)
                 },
+                avoidCutout = avoidCutout,
+                onAvoidCutoutChange = {
+                    avoidCutout = it
+                    onAvoidCutoutChange(it)
+                },
                 onApply = { bitrateKbps, newFps ->
                     prefs?.bitrateKbps = bitrateKbps
                     prefs?.fps = newFps
@@ -657,6 +747,7 @@ fun UScreenMain(
                 },
                 onDismiss = { showSettings = false }
             )
+        }
         }
     }
 }
@@ -796,6 +887,8 @@ private fun SettingsSheet(
     onTouchEnabledChange: (Boolean) -> Unit,
     orientation: Int,
     onOrientationChange: (Int) -> Unit,
+    avoidCutout: Boolean,
+    onAvoidCutoutChange: (Boolean) -> Unit,
     onApply: (bitrateKbps: Int, fps: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -923,6 +1016,36 @@ private fun SettingsSheet(
                 )
             }
             Spacer(Modifier.height(20.dp))
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = avoidCutout,
+                            role = Role.Switch,
+                            onValueChange = onAvoidCutoutChange
+                        )
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Avoid display cutout", fontSize = 14.sp, color = Color(0xFFB0B0C0))
+                        Text(
+                            "Keep the screen out of the notch or camera hole and size the " +
+                                "virtual monitor to fit",
+                            fontSize = 11.sp,
+                            color = Color(0xFF6A6A7E)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = avoidCutout,
+                        onCheckedChange = null,
+                        colors = SwitchDefaults.colors(checkedTrackColor = Accent)
+                    )
+                }
+                Spacer(Modifier.height(20.dp))
+            }
 
             if (!penOnly) {
             Text(
