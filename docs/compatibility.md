@@ -84,6 +84,7 @@ Requirements that follow from the design:
 | Lenovo Tab4 8 Plus (TB-8704F) | 11 | — | works on Fedora 44 Cinnamon | [issue #46](https://github.com/majmichu1/UScreen/issues/46) |
 | CachyOS | KDE Plasma 6.8.3, Wayland | Intel (Raptor Lake) iGPU, `h264_vaapi` | works with a Galaxy Tab S7 (Android 13, S Pen) (1.2.16); encode→display p50 about 127 ms, p95 about 135 ms; about 10 s to connect after start | [issue #68](https://github.com/majmichu1/UScreen/issues/68) |
 | Linux Mint 22.3 | i3 (X11) | AMD Radeon 680M, `h264_vaapi` | works with a Google Pixel 8a (Android 17, touch only) (1.2.19), after building evdi 1.15.1 for kernel 7.0.0; encode→display p50 about 20 ms at 2400x1080 60 fps | [issue #72](https://github.com/majmichu1/UScreen/issues/72) |
+| Fedora 45 | Cinnamon 6.8, X11 | Intel i5-1245U (Iris Xe), `libx264`, `h264_vaapi`, `hevc_vaapi` | works with nine Android devices over USB, Wi-Fi and Bluetooth PAN ADB, tested on a locally patched fork based on 1.2.19; stock 1.2.19 host and app together not tried; S Pen pressure, tilt and eraser not verified | [issue #77](https://github.com/majmichu1/UScreen/issues/77) |
 
 Any Android 8.1+ device with a hardware H.264 decoder should work — the app
 reports its own panel size and the virtual display is generated to match.

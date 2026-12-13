@@ -3,7 +3,9 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
-## Unreleased
+## 1.2.20 — 2026-12-13
+
+- New "Avoid display cutout" switch in the app's settings. It keeps the picture out of the notch or camera hole and reports the smaller area to the host, so the virtual monitor is sized to fit. Off by default; with it off nothing changes. This release needs the new app on the tablet ([#75](https://github.com/majmichu1/UScreen/pull/75) by italovisconti, for [#70](https://github.com/majmichu1/UScreen/issues/70)).
 
 - An interrupted ADB package check preserves an already assigned tablet display. UScreen only treats the app as missing when Android reports a completed package check with no installed path.
   ([#73](https://github.com/majmichu1/UScreen/pull/73) by H234598).
