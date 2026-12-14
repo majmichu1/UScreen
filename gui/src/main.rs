@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -319,8 +319,132 @@ fn run_system_setup() -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SystemdUnitState {
+    load_state: String,
+    active_state: String,
+    unit_file_state: String,
+    exec_start_path: Option<PathBuf>,
+}
+
+impl SystemdUnitState {
+    fn is_loaded(&self) -> bool {
+        self.load_state == "loaded"
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(
+            self.active_state.as_str(),
+            "active" | "activating" | "reloading"
+        )
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.unit_file_state == "enabled"
+    }
+}
+
+fn parse_systemd_unit_state(output: &str) -> SystemdUnitState {
+    let mut state = SystemdUnitState::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "LoadState" => state.load_state = value.to_string(),
+            "ActiveState" => state.active_state = value.to_string(),
+            "UnitFileState" => state.unit_file_state = value.to_string(),
+            "ExecStart" => {
+                if let Some(rest) = value.split("path=").nth(1) {
+                    let path = rest.split([';', '}']).next().unwrap_or("").trim();
+                    if !path.is_empty() {
+                        state.exec_start_path = Some(PathBuf::from(path));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+fn same_binary_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn should_use_systemd_for_stop(state: &SystemdUnitState) -> bool {
+    state.is_loaded() && state.is_active()
+}
+
+fn should_use_systemd_for_start(state: &SystemdUnitState, uscreen_bin: Option<&Path>) -> bool {
+    if !state.is_loaded() {
+        return false;
+    }
+    if state.is_active() || state.is_enabled() {
+        return true;
+    }
+    match (state.exec_start_path.as_deref(), uscreen_bin) {
+        (Some(unit_bin), Some(bin)) => same_binary_path(unit_bin, bin),
+        _ => false,
+    }
+}
+
+fn should_use_systemd_for_restart(state: &SystemdUnitState, uscreen_bin: Option<&Path>) -> bool {
+    should_use_systemd_for_stop(state) || should_use_systemd_for_start(state, uscreen_bin)
+}
+
+fn systemd_unit_state() -> Option<SystemdUnitState> {
+    let out = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState,ActiveState,UnitFileState,ExecStart",
+            "uscreen.service",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_systemd_unit_state(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn run_systemctl_user(action: &str) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", action, "uscreen.service"])
+        .output()
+        .map_err(|e| format!("systemctl failed: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("systemctl --user {} uscreen.service failed: {}", action, out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn pid_file_running() -> bool {
+    std::fs::read_to_string(pid_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|pid| PathBuf::from(format!("/proc/{}", pid)).exists())
+}
+
 fn start_daemon() -> Result<(), String> {
-    let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
+    let bin = find_uscreen_bin();
+    if let Some(state) = systemd_unit_state() {
+        if should_use_systemd_for_start(&state, bin.as_deref()) {
+            return run_systemctl_user("start");
+        }
+    }
+    let bin = bin.ok_or("uscreen binary not found — run `make install`")?;
     let log_dir = PathBuf::from(format!("{}/.local/share/uscreen", home()));
     let _ = std::fs::create_dir_all(&log_dir);
     let log = std::fs::File::create(log_dir.join("daemon.log")).map_err(|e| e.to_string())?;
@@ -343,12 +467,32 @@ fn start_daemon() -> Result<(), String> {
 }
 
 fn stop_daemon() -> Result<(), String> {
+    if let Some(state) = systemd_unit_state() {
+        if should_use_systemd_for_stop(&state) {
+            run_systemctl_user("stop")?;
+            if !pid_file_running() {
+                return Ok(());
+            }
+        }
+    }
     let bin = find_uscreen_bin().ok_or("uscreen binary not found")?;
     Command::new(bin)
         .arg("stop")
         .output()
         .map_err(|e| format!("Failed to stop daemon: {}", e))?;
     Ok(())
+}
+
+fn restart_daemon() -> Result<(), String> {
+    let bin = find_uscreen_bin();
+    if let Some(state) = systemd_unit_state() {
+        if should_use_systemd_for_restart(&state, bin.as_deref()) {
+            return run_systemctl_user("restart");
+        }
+    }
+    let _ = stop_daemon();
+    std::thread::sleep(Duration::from_millis(500));
+    start_daemon()
 }
 
 fn check_encoder(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Result<(), String> {
@@ -527,9 +671,7 @@ impl App {
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
-                    let _ = stop_daemon();
-                    std::thread::sleep(Duration::from_millis(500));
-                    match start_daemon() {
+                    match restart_daemon() {
                         Ok(_) => self.message = "Settings saved — daemon restarted".into(),
                         Err(e) => self.message = e,
                     }
@@ -1601,5 +1743,84 @@ mod tests {
         assert!(!labels.iter().any(|l| l == "Setup needed"));
         assert!(!labels.iter().any(|l| l == EVDI_BTN));
         assert!(!labels.iter().any(|l| l == HEADLESS_STATUS));
+    }
+
+    #[test]
+    fn parses_systemd_unit_state_and_decides_when_to_use_service() {
+        let active = parse_systemd_unit_state(
+            "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\
+             ExecStart={ path=/usr/bin/uscreen ; argv[]=/usr/bin/uscreen start ; ignore_errors=no }\n",
+        );
+        assert!(active.is_loaded());
+        assert!(active.is_active());
+        assert!(active.is_enabled());
+        assert_eq!(active.exec_start_path, Some(PathBuf::from("/usr/bin/uscreen")));
+        assert!(should_use_systemd_for_stop(&active));
+        assert!(should_use_systemd_for_start(&active, Some(Path::new("/tmp/other/uscreen"))));
+        assert!(should_use_systemd_for_restart(&active, Some(Path::new("/tmp/other/uscreen"))));
+
+        // Disabled but installed unit matching this binary still uses systemd so logs reach journal.
+        let disabled_matching = parse_systemd_unit_state(
+            "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n\
+             ExecStart={ path=/usr/bin/uscreen ; argv[]=/usr/bin/uscreen start }\n",
+        );
+        assert!(!should_use_systemd_for_stop(&disabled_matching));
+        assert!(should_use_systemd_for_start(&disabled_matching, Some(Path::new("/usr/bin/uscreen"))));
+        assert!(!should_use_systemd_for_start(&disabled_matching, Some(Path::new("/tmp/dev/uscreen"))));
+
+        // Missing unit falls back to direct binary control.
+        let missing = parse_systemd_unit_state(
+            "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
+        );
+        assert!(!should_use_systemd_for_stop(&missing));
+        assert!(!should_use_systemd_for_start(&missing, Some(Path::new("/usr/bin/uscreen"))));
+        assert!(!should_use_systemd_for_restart(&missing, Some(Path::new("/usr/bin/uscreen"))));
+    }
+
+    #[test]
+    fn gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active() {
+        if !isolated(
+            "gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active",
+            "#!/bin/sh\nif [ \"$1\" = check-encoder ]; then exit 0; fi\necho \"$*\" >> \"$HOME/direct-uscreen\"\n",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(home());
+        let systemctl = root.join("systemctl");
+        std::fs::write(
+            &systemctl,
+            r#"#!/bin/sh
+if [ "$1" = "--user" ] && [ "$2" = "show" ]; then
+    echo "LoadState=loaded"
+    echo "ActiveState=active"
+    echo "UnitFileState=enabled"
+    echo "ExecStart={ path=$HOME/.local/bin/uscreen ; argv[]=$HOME/.local/bin/uscreen start }"
+    exit 0
+fi
+printf '%s\n' "$*" >> "$HOME/systemctl-actions"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        wait_for_check(&mut app);
+        assert_eq!(app.message, "Settings saved — daemon restarted");
+
+        start_daemon().unwrap();
+        stop_daemon().unwrap();
+
+        let actions = std::fs::read_to_string(root.join("systemctl-actions")).unwrap();
+        assert_eq!(
+            actions,
+            "--user restart uscreen.service\n--user start uscreen.service\n--user stop uscreen.service\n"
+        );
+        assert!(
+            !root.join("direct-uscreen").exists(),
+            "GUI must not bypass systemd and spawn uscreen directly when uscreen.service is active"
+        );
     }
 }
