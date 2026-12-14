@@ -4,7 +4,8 @@
 
 Dependencies: Rust (stable), gcc, `pkg-config`, `libdrm` headers, `ffmpeg`,
 `adb`, and either the `evdi` kernel module + `libevdi` headers or (for the
-Hyprland headless backend) `wayland-scanner` and `wayland-client` headers. See
+Hyprland headless backend) `wayland-scanner`, `wayland-client` headers, and
+`wlr-protocols` (or `WLR_SCREENCOPY_XML=/path/to/wlr-screencopy-unstable-v1.xml`). See
 [installation.md](installation.md) for the per-distribution package names.
 
 ```bash

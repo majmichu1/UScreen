@@ -15,20 +15,25 @@ build-helper:
 	$(CC) -O3 -o host/evdi/evdi_helper host/evdi/evdi_helper.c -levdi -lpthread -Ihost/evdi
 	@echo "✓ EVDI helper: host/evdi/evdi_helper"
 
-# Hyprland headless-output helper: no kernel module, needs wayland-client.
-# Uses system wlr-protocols XML when installed (or WLR_SCREENCOPY_XML if set),
-# falling back to the vendored copy in host/hypr/.
+# Hyprland headless-output helper: no kernel module, needs wayland-client and
+# wlr-protocols (or WLR_SCREENCOPY_XML=/path/to/wlr-screencopy-unstable-v1.xml).
 HYPR_PROTO = host/hypr/wlr-screencopy-unstable-v1
+FIND_WLR_XML = xml="$(WLR_SCREENCOPY_XML)"; \
+	if [ -z "$$xml" ]; then \
+		for d in "$$(pkg-config --variable=pkgdatadir wlr-protocols 2>/dev/null || true)" /usr/share/wlr-protocols /usr/local/share/wlr-protocols; do \
+			if [ -n "$$d" ] && [ -f "$$d/unstable/wlr-screencopy-unstable-v1.xml" ]; then \
+				xml="$$d/unstable/wlr-screencopy-unstable-v1.xml"; \
+				break; \
+			fi; \
+		done; \
+	fi
+
 build-hypr-helper:
 	@set -e; \
-	xml="$(WLR_SCREENCOPY_XML)"; \
-	if [ -z "$$xml" ]; then \
-		dir="$$(pkg-config --variable=pkgdatadir wlr-protocols 2>/dev/null || true)"; \
-		if [ -n "$$dir" ] && [ -f "$$dir/unstable/wlr-screencopy-unstable-v1.xml" ]; then \
-			xml="$$dir/unstable/wlr-screencopy-unstable-v1.xml"; \
-		else \
-			xml="$(HYPR_PROTO).xml"; \
-		fi; \
+	$(FIND_WLR_XML); \
+	if [ -z "$$xml" ] || [ ! -f "$$xml" ]; then \
+		echo "Error: wlr-screencopy-unstable-v1.xml not found. Install wlr-protocols or pass WLR_SCREENCOPY_XML=/path/to/wlr-screencopy-unstable-v1.xml." >&2; \
+		exit 1; \
 	fi; \
 	wayland-scanner client-header "$$xml" $(HYPR_PROTO)-client-protocol.h; \
 	wayland-scanner private-code "$$xml" $(HYPR_PROTO)-protocol.c
@@ -43,14 +48,15 @@ build:
 	else \
 		echo "Skipping evdi_helper (libevdi not installed)"; \
 	fi; \
-	if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client 2>/dev/null; then \
-		$(MAKE) build-hypr-helper || exit 1; \
+	$(FIND_WLR_XML); \
+	if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client 2>/dev/null && [ -n "$$xml" ] && [ -f "$$xml" ]; then \
+		$(MAKE) build-hypr-helper WLR_SCREENCOPY_XML="$$xml" || exit 1; \
 		built=1; \
 	else \
-		echo "Skipping hypr_helper (wayland-scanner or wayland-client not installed)"; \
+		echo "Skipping hypr_helper (needs wayland-scanner, wayland-client, and wlr-protocols or WLR_SCREENCOPY_XML)"; \
 	fi; \
 	if [ "$$built" = "0" ]; then \
-		echo "Error: neither libevdi nor wayland-scanner/wayland-client is installed; cannot build a capture helper." >&2; \
+		echo "Error: neither libevdi nor wayland-scanner/wayland-client/wlr-protocols is installed; cannot build a capture helper." >&2; \
 		exit 1; \
 	fi
 	$(CARGO) build --release
