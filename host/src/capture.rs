@@ -1052,9 +1052,7 @@ impl CaptureManager {
                         self.config.width_mm, self.config.height_mm,
                         s.width, s.height, s.fps, s.width_mm, s.height_mm
                     );
-                    if let Some(mut h) = self.helper_child.take() {
-                        Self::terminate(&mut h, self.helper_label()).await;
-                    }
+                    self.stop_helper().await;
                     // Give the compositor a moment to process the unplug
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
@@ -1082,9 +1080,9 @@ impl CaptureManager {
                 if let Some(mut e) = self.encoder_child.take() {
                     let _ = e.start_kill();
                 }
-                if let Some(mut h) = self.helper_child.take() {
+                if self.helper_child.is_some() {
                     info!("No tablet is a screen — disconnecting the virtual display");
-                    Self::terminate(&mut h, self.helper_label()).await;
+                    self.stop_helper().await;
                 }
                 encoder_mode = None;
                 tokio::select! {
@@ -1161,9 +1159,7 @@ impl CaptureManager {
             if self.encoder_child.is_none() {
                 if let Err(e) = self.start_encoder().await {
                     error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
-                    if let Some(mut h) = self.helper_child.take() {
-                        Self::terminate(&mut h, self.helper_label()).await;
-                    }
+                    self.stop_helper().await;
                     tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
@@ -1352,9 +1348,7 @@ impl CaptureManager {
                 let _ = e.start_kill();
             }
             if !settings_changed && !mode_changed {
-                if let Some(mut h) = self.helper_child.take() {
-                    Self::terminate(&mut h, self.helper_label()).await;
-                }
+                self.stop_helper().await;
             }
             encoder_mode = None;
             // Reset codec config so it gets re-extracted on restart
@@ -1496,6 +1490,18 @@ impl CaptureManager {
         }
     }
 
+    async fn stop_helper(&mut self) {
+        if let Some(task) = self.helper_stdout_task.take() {
+            task.abort();
+        }
+        if let Some(mut child) = self.helper_child.take() {
+            Self::terminate(&mut child, self.helper_label()).await;
+        }
+        if self.helper_card.take().is_some() {
+            let _ = self.card_tx.send(None);
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
@@ -1506,6 +1512,9 @@ impl CaptureManager {
         if let Some(mut child) = self.encoder_child.take() {
             let _ = child.start_kill();
         }
+        if self.helper_card.take().is_some() {
+            let _ = self.card_tx.send(None);
+        }
     }
 
     /// Stop the pipeline and wait for the children to actually be gone.
@@ -1515,15 +1524,10 @@ impl CaptureManager {
     /// with an immediate restart — which is exactly what "Apply & restart" in
     /// the GUI does — and two processes on one FIFO produce torn frames.
     pub async fn shutdown(&mut self) {
-        if let Some(task) = self.helper_stdout_task.take() {
-            task.abort();
-        }
         if let Some(mut child) = self.encoder_child.take() {
             Self::terminate(&mut child, "ffmpeg").await;
         }
-        if let Some(mut child) = self.helper_child.take() {
-            Self::terminate(&mut child, self.helper_label()).await;
-        }
+        self.stop_helper().await;
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
     }
 
