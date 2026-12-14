@@ -64,12 +64,22 @@ build:
 
 install: build edid
 	mkdir -p $(BIN_DIR) $(DATA_DIR)/edid
-	# rm first: cp into a running binary fails with "text file busy"
-	rm -f $(BIN_DIR)/uscreen $(BIN_DIR)/uscreen-gui $(BIN_DIR)/evdi_helper $(BIN_DIR)/hypr_helper
-	cp target/release/uscreen $(BIN_DIR)/uscreen
-	cp target/release/uscreen-gui $(BIN_DIR)/uscreen-gui
-	if [ -x host/evdi/evdi_helper ]; then cp host/evdi/evdi_helper $(BIN_DIR)/evdi_helper; fi
-	if [ -x host/hypr/hypr_helper ]; then cp host/hypr/hypr_helper $(BIN_DIR)/hypr_helper; fi
+	# Remove each binary only immediately before copying its replacement
+	# (cp into a running binary fails with "text file busy"), so an existing
+	# installed helper is preserved when the build skipped it.
+	@set -e; \
+	for pair in \
+		target/release/uscreen:uscreen \
+		target/release/uscreen-gui:uscreen-gui \
+		host/evdi/evdi_helper:evdi_helper \
+		host/hypr/hypr_helper:hypr_helper; do \
+		src="$${pair%%:*}"; dst="$(BIN_DIR)/$${pair#*:}"; \
+		if [ -x "$$src" ]; then \
+			rm -f "$$dst" && cp "$$src" "$$dst"; \
+		elif [ -e "$$dst" ]; then \
+			echo "Keeping existing $$dst ($$src was not built)"; \
+		fi; \
+	done
 	cp edid/s9ultra.bin $(DATA_DIR)/edid/
 	@echo "✓ Installed to $(BIN_DIR)/"
 	mkdir -p ${HOME}/.local/share/applications
