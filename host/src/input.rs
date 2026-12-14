@@ -654,22 +654,19 @@ impl UInputDevice {
                 self.syn()?;
             }
             1 => {
-                // UP, in two frames, mirroring DOWN.
+                // UP — tip comes off the glass while the tool stays in proximity.
                 //
-                // The lift position is the pen's last sample. It goes out with
-                // the tip coming up and the tool still in proximity: libinput
-                // ignores axes in the frame that takes the tool out, so with
-                // everything in one frame the last stretch of every stroke was
-                // cut by a sample.
+                // The lift position is the pen's last sample, so it goes out
+                // with tip-up while BTN_TOOL_PEN/RUBBER remains 1. Leaving
+                // proximity is reported separately by hover-exit (action 4),
+                // disconnect cleanup, or a mode switch; dropping the tool key
+                // on every lift made taps report proximity-out prematurely.
                 self.emit(EV_ABS, ABS_X, x)?;
                 self.emit(EV_ABS, ABS_Y, y)?;
                 self.emit(EV_ABS, ABS_TILT_X, tilt_x)?;
                 self.emit(EV_ABS, ABS_TILT_Y, tilt_y)?;
                 self.emit(EV_KEY, BTN_TOUCH, 0)?;
                 self.emit(EV_ABS, ABS_PRESSURE, 0)?;
-                self.syn()?;
-
-                self.emit(EV_KEY, tool, 0)?;
                 self.syn()?;
             }
             2 => {
@@ -1570,6 +1567,9 @@ async fn handle_connection(
                 if changed.is_err() {
                     break;
                 }
+                if let Ok(mut guard) = uinput.lock() {
+                    guard.release_all();
+                }
                 let pen_only = *mode_rx.borrow();
                 let now = current_settings(&settings_tx);
                 let resp = InputResponse {
@@ -1790,7 +1790,7 @@ fn handle_event(
                     }
                     match action {
                         0 | 3 => guard.pen_proximity = true,
-                        1 | 4 => guard.pen_proximity = false,
+                        4 => guard.pen_proximity = false,
                         5 => guard.pen_button = true,
                         6 => guard.pen_button = false,
                         _ => {}
@@ -1932,6 +1932,9 @@ fn handle_event(
             if *mode_tx.borrow() == pen_only {
                 return;
             }
+            if let Ok(mut guard) = uinput.lock() {
+                guard.release_all();
+            }
             info!(
                 "Tablet switched to {}",
                 if pen_only { "pen-only mode" } else { "second-screen mode" }
@@ -1968,24 +1971,44 @@ mod tests {
         (UInputDevice { file }, path)
     }
 
+    fn devices_with_pen(pen: UInputDevice) -> Arc<std::sync::Mutex<InjectDevices>> {
+        Arc::new(std::sync::Mutex::new(InjectDevices {
+            touch: None,
+            pen: Some(pen),
+            pointer: None,
+            mouse: None,
+            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
+            mouse_product: PRODUCT_TOUCHPAD,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: (0, 0),
+            pointer_area: None,
+            active_slots: 0,
+            pen_proximity: false,
+            pen_button: false,
+        }))
+    }
+
     #[test]
-    fn pen_lift_sends_its_position_before_leaving_proximity() {
+    fn pen_lift_sends_tip_up_and_keeps_proximity() {
         let (mut dev, path) = device_over_file("penlift");
         dev.inject_pen(100, 200, 900, 5, -5, 0, false).unwrap(); // down: 2 frames
-        dev.inject_pen(150, 250, 900, 5, -5, 2, false).unwrap(); // move
-        dev.inject_pen(111, 222, 0, 7, -7, 1, false).unwrap(); // up
+        dev.inject_pen(150, 250, 900, 5, -5, 2, false).unwrap(); // move: 1 frame
+        dev.inject_pen(111, 222, 0, 7, -7, 1, false).unwrap(); // up: 1 frame
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(f.len(), 5, "down is two frames, move one, up two");
+        assert_eq!(f.len(), 4, "down is two frames, move one, up one");
         let tip_up = &f[3];
         assert!(tip_up.contains(&(EV_ABS, ABS_X, 111)) && tip_up.contains(&(EV_ABS, ABS_Y, 222)));
-        assert!(tip_up.contains(&(EV_ABS, ABS_TILT_X, 7)));
+        assert!(tip_up.contains(&(EV_ABS, ABS_TILT_X, 7)) && tip_up.contains(&(EV_ABS, ABS_TILT_Y, -7)));
         assert!(tip_up.contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(tip_up.contains(&(EV_ABS, ABS_PRESSURE, 0)));
         assert!(
-            !tip_up.contains(&(EV_KEY, BTN_TOOL_PEN, 0)),
-            "the tool must still be in proximity while the last sample goes out"
+            !tip_up.contains(&(EV_KEY, BTN_TOOL_PEN, 0))
+                && !tip_up.contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)),
+            "pen lift must keep the tool in proximity"
         );
-        assert_eq!(f[4], vec![(EV_KEY, BTN_TOOL_PEN, 0)], "proximity out in its own frame");
     }
 
     #[test]
@@ -2071,12 +2094,210 @@ mod tests {
     }
 
     #[test]
-    fn eraser_lift_leaves_proximity_with_the_eraser_tool() {
+    fn eraser_lift_keeps_proximity_until_hover_exit() {
         let (mut dev, path) = device_over_file("eraserlift");
-        dev.inject_pen(10, 20, 500, 0, 0, 0, true).unwrap();
-        dev.inject_pen(10, 20, 0, 0, 0, 1, true).unwrap();
+        dev.inject_pen(10, 20, 500, 0, 0, 0, true).unwrap(); // down: 2 frames
+        dev.inject_pen(10, 20, 0, 0, 0, 1, true).unwrap(); // up: 1 frame
+        dev.inject_pen(0, 0, 0, 0, 0, 4, false).unwrap(); // hover exit: 1 frame
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(f.last().unwrap(), &vec![(EV_KEY, BTN_TOOL_RUBBER, 0)]);
+        assert_eq!(f.len(), 4, "down is two frames, up one, hover exit one");
+        assert!(f[0].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+        assert!(f[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(
+            !f[2].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0))
+                && !f[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)),
+            "eraser lift must keep BTN_TOOL_RUBBER in proximity"
+        );
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+    }
+
+    #[test]
+    fn pen_hover_exit_leaves_proximity() {
+        let (dev, path) = device_over_file("penhoverexit");
+        let uinput = devices_with_pen(dev);
+        let (mode_tx, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+
+        handle_event(
+            InputEvent::Pen {
+                x: 0.5,
+                y: 0.5,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                eraser: false,
+                action: 0,
+            },
+            &uinput,
+            &None,
+            &mode_tx,
+            &latency,
+        );
+        handle_event(
+            InputEvent::Pen {
+                x: 0.5,
+                y: 0.5,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                eraser: false,
+                action: 1,
+            },
+            &uinput,
+            &None,
+            &mode_tx,
+            &latency,
+        );
+        assert!(uinput.lock().unwrap().pen_proximity, "lift must keep pen_proximity active");
+
+        handle_event(
+            InputEvent::Pen {
+                x: 0.0,
+                y: 0.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                eraser: false,
+                action: 4,
+            },
+            &uinput,
+            &None,
+            &mode_tx,
+            &latency,
+        );
+        assert!(!uinput.lock().unwrap().pen_proximity, "hover exit clears pen_proximity");
+
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 4, "down is two frames, lift one, hover exit one");
+        assert!(f[3].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[3].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+    }
+
+    #[tokio::test]
+    async fn pen_leaves_proximity_on_disconnect() {
+        let (dev, path) = device_over_file("pendisconnect");
+        let uinput = devices_with_pen(dev);
+        let (mode_tx, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+        let relaunch = Arc::new(tokio::sync::Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uinput_srv = uinput.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(
+                stream,
+                InputConfig::default(),
+                None,
+                mode_tx,
+                latency,
+                uinput_srv,
+                relaunch,
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}", addr))
+            .await
+            .unwrap();
+        let _ = ws.next().await; // greeting
+        ws.send(Message::Text(
+            r#"{"type":"pen","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0,"eraser":false,"action":0}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            r#"{"type":"pen","x":0.5,"y":0.5,"pressure":0.0,"tilt_x":0,"tilt_y":0,"eraser":false,"action":1}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.close(None).await.unwrap();
+        server.await.unwrap();
+
+        assert!(!uinput.lock().unwrap().pen_proximity, "disconnect clears pen_proximity");
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 4, "down is two frames, lift one, disconnect release one");
+        assert!(
+            !f[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0))
+                && !f[2].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)),
+            "lift must not emit tool-out"
+        );
+        assert!(f[3].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[3].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+    }
+
+    #[test]
+    fn pen_leaves_proximity_on_mode_switch() {
+        let (dev, path) = device_over_file("penmodeswitch");
+        let uinput = devices_with_pen(dev);
+        let (mode_tx, _mode_rx) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+
+        handle_event(
+            InputEvent::Pen {
+                x: 0.5,
+                y: 0.5,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                eraser: false,
+                action: 0,
+            },
+            &uinput,
+            &None,
+            &mode_tx,
+            &latency,
+        );
+        handle_event(
+            InputEvent::Pen {
+                x: 0.5,
+                y: 0.5,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                eraser: false,
+                action: 1,
+            },
+            &uinput,
+            &None,
+            &mode_tx,
+            &latency,
+        );
+        assert!(uinput.lock().unwrap().pen_proximity);
+
+        // Re-sending the current mode is a no-op and keeps proximity.
+        handle_event(InputEvent::Mode { pen_only: false }, &uinput, &None, &mode_tx, &latency);
+        assert!(uinput.lock().unwrap().pen_proximity);
+
+        // Switching to a different mode emits tool-out and clears proximity.
+        handle_event(InputEvent::Mode { pen_only: true }, &uinput, &None, &mode_tx, &latency);
+        assert!(!uinput.lock().unwrap().pen_proximity);
+        assert!(*mode_tx.borrow());
+
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 4, "down is two frames, lift one, mode switch release one");
+        assert!(
+            !f[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0))
+                && !f[2].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)),
+            "lift must not emit tool-out"
+        );
+        assert!(f[3].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[3].contains(&(EV_ABS, ABS_PRESSURE, 0)));
     }
 }
