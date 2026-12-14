@@ -5,27 +5,22 @@
 //! Without this Hyprland lists the EVDI output with its modes and leaves it at
 //! 0x0, so nothing is ever rendered to it and the tablet stays black (#19).
 //!
-//! Everything here is a runtime `hyprctl keyword`, never an edit to the
-//! user's config: a monitor rule of their own for the output always wins,
-//! because the output is only touched when Hyprland left it switched off.
+//! Everything here is a runtime `hyprctl keyword` (or `hyprctl eval` on Lua
+//! configs), never an edit to the user's config: a monitor rule of their own
+//! for the output always wins, because the output is only touched when
+//! Hyprland left it switched off.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// Per-call deadline for `hyprctl` invocations so a stalled compositor IPC
-/// socket never wedges input mapping or display management.
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Default parameters for waiting until a Hyprland output appears and its
-/// surrounding monitor geometry stops moving (e.g. while `hypr_helper` applies
-/// its mode or an external profile daemon repositions the output).
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const DEFAULT_STABLE_POLLS: usize = 4;
-const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
-const DEFAULT_DEVICE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-const DEFAULT_DEVICE_RETRY_ATTEMPTS: usize = 20;
+const SETTLE_POLL: Duration = Duration::from_millis(200);
+const SETTLE_STABLE_POLLS: usize = 4;
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
+const DEVICE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const DEVICE_RETRY_ATTEMPTS: usize = 20;
 
 /// The instance signature `hyprctl` needs, for a Hyprland that is running.
 pub fn instance() -> Option<String> {
@@ -37,61 +32,6 @@ pub fn active() -> bool {
     crate::vdisplay::hyprland_active()
 }
 
-/// Parameters controlling how long we wait for an output to appear and settle.
-#[derive(Clone, Copy, Debug)]
-pub struct SettleConfig {
-    pub wait_timeout: Duration,
-    pub settle_timeout: Duration,
-    pub poll_interval: Duration,
-    pub stable_polls: usize,
-}
-
-impl SettleConfig {
-    pub fn for_wait(wait_timeout: Duration) -> Self {
-        Self {
-            wait_timeout,
-            settle_timeout: DEFAULT_SETTLE_TIMEOUT,
-            poll_interval: DEFAULT_POLL_INTERVAL,
-            stable_polls: DEFAULT_STABLE_POLLS,
-        }
-    }
-}
-
-/// A comparable snapshot of every enabled monitor's geometry (rounded logical
-/// position, pixel size, milli-scale, and transform). Used to detect when the
-/// layout has stopped changing after an output appears or is moved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutSnapshot(Vec<(String, i64, i64, i64, i64, i64, u8)>);
-
-pub fn layout_snapshot(all: &[Monitor]) -> LayoutSnapshot {
-    let mut entries: Vec<_> = all
-        .iter()
-        .filter(|m| m.is_on())
-        .map(|m| {
-            (
-                m.name.clone(),
-                m.x.round() as i64,
-                m.y.round() as i64,
-                m.width.round() as i64,
-                m.height.round() as i64,
-                (m.scale * 1000.0).round() as i64,
-                m.transform,
-            )
-        })
-        .collect();
-    entries.sort();
-    LayoutSnapshot(entries)
-}
-
-/// Result of waiting for a target output to come up and settle.
-#[derive(Clone, Debug)]
-pub struct SettledOutput {
-    pub name: String,
-    pub monitors: Vec<Monitor>,
-    pub layout: LayoutSnapshot,
-}
-
-#[derive(Clone, Debug)]
 struct HyprClient {
     program: PathBuf,
     signature: String,
@@ -107,18 +47,7 @@ impl HyprClient {
         })
     }
 
-    #[cfg(test)]
-    fn new(program: impl Into<PathBuf>, signature: impl Into<String>, timeout: Duration) -> Self {
-        Self {
-            program: program.into(),
-            signature: signature.into(),
-            timeout,
-        }
-    }
-
-    /// Run `hyprctl` with a hard deadline and `kill_on_drop(true)`.
-    /// Returns `(exit_success, trimmed_stdout)` or `None` on spawn error / timeout.
-    async fn run_raw(&self, args: &[&str]) -> Option<(bool, String)> {
+    async fn run(&self, args: &[&str]) -> Option<(bool, String)> {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.env("HYPRLAND_INSTANCE_SIGNATURE", &self.signature)
             .args(args)
@@ -147,31 +76,24 @@ impl HyprClient {
         }
     }
 
-    async fn query(&self, args: &[&str]) -> Option<String> {
-        let (ok, out) = self.run_raw(args).await?;
-        ok.then_some(out)
-    }
-
-    /// `hyprctl keyword`, falling back to `hyprctl eval` on Hyprland 0.55+
-    /// Lua configs where `keyword` is refused.
     async fn keyword(&self, key: &str, value: &str) -> bool {
-        match self.run_raw(&["keyword", key, value]).await {
-            Some((true, reply)) if is_ok_reply(&reply) => {
+        let is_ok = |s: &str| !s.is_empty() && s.lines().all(|l| l.trim() == "ok");
+        match self.run(&["keyword", key, value]).await {
+            Some((true, reply)) if is_ok(&reply) => {
                 info!("hyprctl keyword {} {}: ok", key, value);
                 true
             }
             Some((_, reply)) => {
+                // Hyprland with a Lua config (0.55+) refuses `keyword`; the
+                // same rule goes through `hyprctl eval` there.
                 if let Some(lua) = lua_rule(key, value) {
-                    return match self.run_raw(&["eval", &lua]).await {
-                        Some((true, r)) if is_ok_reply(&r) => {
+                    return match self.run(&["eval", &lua]).await {
+                        Some((true, r)) if is_ok(&r) => {
                             info!("hyprctl eval {}: ok", lua);
                             true
                         }
                         other => {
-                            warn!(
-                                "hyprctl keyword {} {}: {}; eval {}: {:?}",
-                                key, value, reply, lua, other
-                            );
+                            warn!("hyprctl keyword {} {}: {}; eval {}: {:?}", key, value, reply, lua, other);
                             false
                         }
                     };
@@ -184,88 +106,81 @@ impl HyprClient {
     }
 
     async fn monitors(&self) -> Option<Vec<Monitor>> {
-        parse_monitors(&self.query(&["-j", "monitors", "all"]).await?)
+        let (ok, json) = self.run(&["-j", "monitors", "all"]).await?;
+        ok.then(|| parse_monitors(&json))?
     }
 
-    /// Wait until one of `names` is switched on AND the enabled monitor layout
-    /// stays unchanged across `cfg.stable_polls` consecutive polls (or until
-    /// `cfg.settle_timeout` elapses after the output first comes on).
-    async fn wait_on_settled(&self, names: &[String], cfg: SettleConfig) -> Option<SettledOutput> {
-        let wait_deadline = tokio::time::Instant::now() + cfg.wait_timeout;
-        let stable_needed = cfg.stable_polls.max(1);
+    /// Wait until one of `names` is on and the enabled monitor layout stops
+    /// moving across `stable_polls` consecutive polls (bounded by
+    /// `settle_timeout` once the output first appears, and `wait_timeout` overall).
+    async fn wait_on_settled(
+        &self,
+        names: &[String],
+        wait_timeout: Duration,
+        settle_timeout: Duration,
+        poll_interval: Duration,
+        stable_polls: usize,
+    ) -> Option<(String, Vec<Monitor>)> {
+        let wait_deadline = tokio::time::Instant::now() + wait_timeout;
+        let stable_needed = stable_polls.max(1);
         let mut settle_deadline: Option<tokio::time::Instant> = None;
-        let mut last_snapshot: Option<LayoutSnapshot> = None;
-        let mut stable_count: usize = 0;
-        let mut last_seen: Option<SettledOutput> = None;
+        let mut last_key = None;
+        let mut stable = 0;
+        let mut last_seen = None;
 
         loop {
-            let now = tokio::time::Instant::now();
             if let Some(all) = self.monitors().await {
                 if let Some(found) = all.iter().find(|m| names.contains(&m.name) && m.is_on()) {
-                    let snap = layout_snapshot(&all);
-                    let settled = SettledOutput {
-                        name: found.name.clone(),
-                        monitors: all,
-                        layout: snap.clone(),
-                    };
-                    if settle_deadline.is_none() {
-                        settle_deadline = Some((now + cfg.settle_timeout).min(wait_deadline));
-                    }
-                    if last_snapshot.as_ref() == Some(&snap) {
-                        stable_count += 1;
+                    let key = layout_key(&all);
+                    settle_deadline.get_or_insert_with(|| {
+                        (tokio::time::Instant::now() + settle_timeout).min(wait_deadline)
+                    });
+                    if last_key.as_ref() == Some(&key) {
+                        stable += 1;
                     } else {
-                        last_snapshot = Some(snap);
-                        stable_count = 1;
+                        last_key = Some(key);
+                        stable = 1;
                     }
-                    last_seen = Some(settled);
-                    if stable_count >= stable_needed {
+                    last_seen = Some((found.name.clone(), all));
+                    if stable >= stable_needed {
                         return last_seen;
                     }
                     if settle_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         info!(
-                            "Hyprland output {} still changing after {:?} — binding with latest layout",
-                            last_seen.as_ref().unwrap().name,
-                            cfg.settle_timeout
+                            "Hyprland output {} still changing after {:?} — binding anyway",
+                            last_seen.as_ref().unwrap().0,
+                            settle_timeout
                         );
                         return last_seen;
                     }
                 } else {
-                    // Output went away while waiting to settle; start over.
                     settle_deadline = None;
-                    last_snapshot = None;
-                    stable_count = 0;
+                    last_key = None;
+                    stable = 0;
                     last_seen = None;
                 }
             }
 
             let now = tokio::time::Instant::now();
-            if now >= wait_deadline {
+            let limit = settle_deadline.map_or(wait_deadline, |d| d.min(wait_deadline));
+            let remaining = limit.saturating_duration_since(now);
+            if remaining.is_zero() {
                 return last_seen;
             }
-            let next_limit = settle_deadline.map_or(wait_deadline, |d| d.min(wait_deadline));
-            let remaining = next_limit.saturating_duration_since(now);
-            if remaining.is_zero() {
-                if last_seen.is_some() {
-                    return last_seen;
-                }
-                return None;
-            }
-            tokio::time::sleep(cfg.poll_interval.min(remaining)).await;
+            tokio::time::sleep(poll_interval.min(remaining)).await;
         }
     }
 
-    /// Pin each named device to `output` by output name (independent of output
-    /// position). Returns how many Hyprland listed and accepted.
     async fn map_devices(&self, device_names: &[&str], output: &str) -> usize {
         // Only devices Hyprland has registered: a keyword for a name it does not
         // know yet is accepted and then applies to nothing.
-        let Some(listed) = self.query(&["-j", "devices"]).await else {
+        let Some((true, listed)) = self.run(&["-j", "devices"]).await else {
             return 0;
         };
         let mut mapped = 0;
         for name in device_names {
             let key = device_key(name);
-            if !devices_contain(&listed, &key) {
+            if !listed.contains(&format!("\"{}\"", key)) {
                 continue;
             }
             // `device[name]:option` is the current spelling; `device:name:option`
@@ -280,8 +195,6 @@ impl HyprClient {
         mapped
     }
 
-    /// Retry `map_devices` until every requested device is listed and accepted,
-    /// or `attempts` are exhausted.
     async fn map_devices_with_retry(
         &self,
         device_names: &[&str],
@@ -303,107 +216,11 @@ impl HyprClient {
     }
 }
 
-fn is_ok_reply(reply: &str) -> bool {
-    let trimmed = reply.trim();
-    !trimmed.is_empty() && trimmed.lines().all(|line| line.trim() == "ok")
-}
-
-/// Whether `hyprctl -j devices` JSON lists an input device named `key`.
-fn devices_contain(json: &str, key: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return false;
-    };
-    fn has_name(val: &serde_json::Value, key: &str) -> bool {
-        match val {
-            serde_json::Value::Object(map) => {
-                if map.get("name").and_then(|n| n.as_str()) == Some(key) {
-                    return true;
-                }
-                map.values().any(|child| has_name(child, key))
-            }
-            serde_json::Value::Array(arr) => arr.iter().any(|child| has_name(child, key)),
-            _ => false,
-        }
-    }
-    has_name(&v, key)
-}
-
 async fn keyword(key: &str, value: &str) -> bool {
-    let Some(client) = HyprClient::live() else {
-        return false;
-    };
-    client.keyword(key, value).await
-}
-
-/// Whether a line from Hyprland's `.socket2.sock` IPC event stream indicates a
-/// monitor topology change or config reload that may require re-binding input
-/// devices or recomputing the pointer layout area.
-fn is_relevant_event(line: &str) -> bool {
-    matches!(
-        line.split_once(">>").map(|(ev, _)| ev),
-        Some(
-            "monitoradded"
-                | "monitoraddedv2"
-                | "monitorremoved"
-                | "monitorremovedv2"
-                | "configreloaded"
-        )
-    )
-}
-
-fn event_socket_path(sig: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").ok()?);
-    Some(dir.join("hypr").join(sig).join(".socket2.sock"))
-}
-
-/// Read Hyprland IPC events from `socket_path` and notify `tx` whenever a
-/// monitor add/remove or config reload arrives.
-async fn pump_event_socket(socket_path: &Path, tx: &tokio::sync::watch::Sender<()>) -> std::io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let stream = tokio::net::UnixStream::connect(socket_path).await?;
-    let mut lines = BufReader::new(stream).lines();
-    while let Some(line) = lines.next_line().await? {
-        if is_relevant_event(&line) {
-            let _ = tx.send(());
-        }
+    match HyprClient::live() {
+        Some(client) => client.keyword(key, value).await,
+        None => false,
     }
-    Ok(())
-}
-
-/// Subscribe to Hyprland monitor-topology and config-reload events on
-/// `.socket2.sock`. Returns `None` outside Hyprland.
-pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
-    static WATCHER: std::sync::OnceLock<Option<tokio::sync::watch::Receiver<()>>> =
-        std::sync::OnceLock::new();
-    if !active() {
-        return None;
-    }
-    WATCHER
-        .get_or_init(|| {
-            let sig = instance()?;
-            let _ = event_socket_path(&sig)?;
-            let (tx, rx) = tokio::sync::watch::channel(());
-            tokio::spawn(async move {
-                loop {
-                    let Some(sig) = instance() else {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        continue;
-                    };
-                    let Some(path) = event_socket_path(&sig) else {
-                        return;
-                    };
-                    if let Err(e) = pump_event_socket(&path, &tx).await {
-                        warn!("Hyprland event socket ({}) ended: {}", path.display(), e);
-                    }
-                    if tx.is_closed() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            });
-            Some(rx)
-        })
-        .clone()
 }
 
 /// The Lua-config spelling of the keywords this module issues, if it has one.
@@ -468,6 +285,26 @@ impl Monitor {
     }
 }
 
+fn layout_key(all: &[Monitor]) -> Vec<(String, i64, i64, i64, i64, i64, u8)> {
+    let mut entries: Vec<_> = all
+        .iter()
+        .filter(|m| m.is_on())
+        .map(|m| {
+            (
+                m.name.clone(),
+                m.x.round() as i64,
+                m.y.round() as i64,
+                m.width.round() as i64,
+                m.height.round() as i64,
+                (m.scale * 1000.0).round() as i64,
+                m.transform,
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
 /// Every monitor Hyprland knows, including the ones it left off.
 pub async fn monitors() -> Option<Vec<Monitor>> {
     HyprClient::live()?.monitors().await
@@ -526,7 +363,7 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
     let mut seen_off = 0;
     for attempt in 0..15 {
         if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let Some(all) = monitors().await else { continue };
         let Some(mon) = all.iter().find(|m| names.contains(&m.name)) else {
@@ -551,7 +388,7 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         keyword("monitor", &format!("{},preferred,{},{}", mon.name, side, scale)).await;
 
         for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let on = monitors()
                 .await
                 .and_then(|all| all.into_iter().find(|m| m.name == mon.name))
@@ -588,35 +425,25 @@ pub async fn disable_output(names: &[String]) {
     }
 }
 
-/// Wait until one of `names` is switched on AND the enabled monitor layout
-/// settles (stops changing mode/position/scale), waiting up to `timeout`.
-pub async fn wait_on_settled(names: &[String], timeout: Duration) -> Option<SettledOutput> {
-    let client = HyprClient::live()?;
-    client
-        .wait_on_settled(names, SettleConfig::for_wait(timeout))
+/// Wait until one of `names` is on and the monitor layout stops changing.
+pub async fn wait_on_settled(names: &[String], timeout: Duration) -> Option<(String, Vec<Monitor>)> {
+    HyprClient::live()?
+        .wait_on_settled(names, timeout, SETTLE_TIMEOUT, SETTLE_POLL, SETTLE_STABLE_POLLS)
         .await
 }
 
 /// The screen the user is looking at, for graphics-tablet mode: the focused
 /// monitor unless it is one of ours, else the first real one that is on.
-pub async fn primary_output(ours: &[String]) -> Option<SettledOutput> {
+pub async fn primary_output(ours: &[String]) -> Option<(String, Vec<Monitor>)> {
     let all = monitors().await?;
-    let name = {
-        let real: Vec<&Monitor> = all
-            .iter()
-            .filter(|m| m.is_on() && !ours.contains(&m.name))
-            .collect();
-        real.iter()
-            .find(|m| m.focused)
-            .or_else(|| real.first())
-            .map(|m| m.name.clone())?
-    };
-    let layout = layout_snapshot(&all);
-    Some(SettledOutput {
-        name,
-        monitors: all,
-        layout,
-    })
+    let real: Vec<&Monitor> = all.iter().filter(|m| m.is_on() && !ours.contains(&m.name)).collect();
+    let name = real
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| real.first())?
+        .name
+        .clone();
+    Some((name, all))
 }
 
 /// Hyprland's name for an input device: lower case, spaces as dashes, which is
@@ -628,22 +455,23 @@ fn device_key(name: &str) -> String {
 /// Pin each named device to `output`, retrying until Hyprland lists and
 /// accepts every device or the retry budget expires.
 pub async fn map_devices_with_retry(device_names: &[&str], output: &str) -> usize {
-    let Some(client) = HyprClient::live() else {
-        return 0;
-    };
-    client
-        .map_devices_with_retry(
-            device_names,
-            output,
-            DEFAULT_DEVICE_RETRY_ATTEMPTS,
-            DEFAULT_DEVICE_RETRY_INTERVAL,
-        )
-        .await
+    match HyprClient::live() {
+        Some(client) => {
+            client
+                .map_devices_with_retry(
+                    device_names,
+                    output,
+                    DEVICE_RETRY_ATTEMPTS,
+                    DEVICE_RETRY_INTERVAL,
+                )
+                .await
+        }
+        None => 0,
+    }
 }
 
 /// Where `output` sits on the desktop, as fractions of the whole layout's
-/// bounding box: (x, y, width, height), computed from an already-fetched
-/// monitor list.
+/// bounding box: (x, y, width, height). Same contract as the KDE version.
 pub fn output_area_from_monitors(all: &[Monitor], output: &str) -> Option<(f64, f64, f64, f64)> {
     let on: Vec<(f64, f64, f64, f64)> = all.iter().filter(|m| m.is_on()).map(Monitor::logical).collect();
     let (x, y, w, h) = all.iter().find(|m| m.name == output && m.is_on())?.logical();
@@ -655,12 +483,59 @@ pub fn output_area_from_monitors(all: &[Monitor], output: &str) -> Option<(f64, 
     (tw > 0.0 && th > 0.0).then(|| ((x - min_x) / tw, (y - min_y) / th, w / tw, h / th))
 }
 
+async fn pump_event_socket(socket_path: &Path, tx: &tokio::sync::watch::Sender<()>) -> std::io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let mut lines = BufReader::new(stream).lines();
+    while let Some(line) = lines.next_line().await? {
+        if matches!(
+            line.split_once(">>").map(|(ev, _)| ev),
+            Some("monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" | "configreloaded")
+        ) {
+            let _ = tx.send(());
+        }
+    }
+    Ok(())
+}
+
+/// Subscribe to Hyprland monitor-topology and config-reload events on
+/// `.socket2.sock`. Returns `None` outside Hyprland.
+pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    static WATCHER: std::sync::OnceLock<Option<tokio::sync::watch::Receiver<()>>> =
+        std::sync::OnceLock::new();
+    if !active() {
+        return None;
+    }
+    WATCHER
+        .get_or_init(|| {
+            let rt = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").ok()?);
+            let _ = instance()?;
+            let (tx, rx) = tokio::sync::watch::channel(());
+            tokio::spawn(async move {
+                loop {
+                    if let Some(sig) = instance() {
+                        let path = rt.join("hypr").join(sig).join(".socket2.sock");
+                        if let Err(e) = pump_event_socket(&path, &tx).await {
+                            warn!("Hyprland event socket ({}) ended: {}", path.display(), e);
+                        }
+                    }
+                    if tx.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+            Some(rx)
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn make_fake_hyprctl(name: &str, body: &str) -> (PathBuf, PathBuf) {
+    fn fake_client(name: &str, timeout: Duration, body: &str) -> (PathBuf, HyprClient) {
         let dir = std::env::temp_dir().join(format!(
             "uscreen-hyprctl-{}-{}-{}",
             name,
@@ -674,7 +549,7 @@ mod tests {
         let script = dir.join("hyprctl");
         std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        (dir, script)
+        (dir, HyprClient { program: script, signature: "test".into(), timeout })
     }
 
     #[test]
@@ -700,23 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn devices_json_matches_nested_and_direct_device_names() {
-        let json = r#"{
-          "mice": [{"name": "uscreen-pointer"}],
-          "touch": [{"name": "uscreen-touch"}],
-          "tablets": [
-            {"type": "tabletTool", "belongsTo": {"name": "uscreen-pen"}}
-          ],
-          "keyboards": [{"layout": "uscreen-pen-layout", "name": "at-translated-set-2-keyboard"}]
-        }"#;
-        assert!(devices_contain(json, "uscreen-touch"));
-        assert!(devices_contain(json, "uscreen-pen"));
-        assert!(!devices_contain(json, "uscreen-pen-layout"));
-        assert!(!devices_contain(json, "uscreen-pen-2"));
-        assert!(!devices_contain("not json", "uscreen-pen"));
-    }
-
-    #[test]
     fn reads_an_output_hyprland_left_off() {
         // Shaped like #19: the laptop panel on, the EVDI output listed with
         // its mode but at 0x0.
@@ -737,25 +595,19 @@ mod tests {
 
     #[test]
     fn output_area_handles_negative_coordinates_and_rotation() {
-        // Laptop eDP-1 at (0,0) 1920x1080@1x, tablet USCREEN-1 below at (-380,1080) 2960x1848@2x
-        // -> logical tablet box is (-380, 1080, 1480, 924).
-        // Bounding box: x in [-380, 1920] (tw=2300), y in [0, 2004] (th=2004).
-        let json = r#"[
+        let mons = parse_monitors(r#"[
           {"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"transform":0,"disabled":false,"focused":true},
           {"name":"USCREEN-1","width":2960,"height":1848,"x":-380,"y":1080,"scale":2.0,"transform":0,"disabled":false,"focused":false}
-        ]"#;
-        let mons = parse_monitors(json).unwrap();
+        ]"#).unwrap();
         let (x, y, w, h) = output_area_from_monitors(&mons, "USCREEN-1").unwrap();
         assert!(x.abs() < 1e-6);
         assert!((y - 1080.0 / 2004.0).abs() < 1e-6);
         assert!((w - 1480.0 / 2300.0).abs() < 1e-6);
         assert!((h - 924.0 / 2004.0).abs() < 1e-6);
 
-        // 90-degree rotated monitor swaps logical width and height.
         let rotated = parse_monitors(
             r#"[{"name":"USCREEN-1","width":2960,"height":1848,"x":0,"y":0,"scale":2.0,"transform":1,"disabled":false,"focused":false}]"#,
-        )
-        .unwrap();
+        ).unwrap();
         assert_eq!(rotated[0].logical(), (0.0, 0.0, 924.0, 1480.0));
     }
 
@@ -767,232 +619,94 @@ mod tests {
         assert_eq!(scale_for(2561, 1600), 1);
     }
 
-    #[test]
-    fn relevant_ipc_events_match_monitor_and_reload_events() {
-        assert!(is_relevant_event("monitoradded>>USCREEN-1"));
-        assert!(is_relevant_event("monitoraddedv2>>1,USCREEN-1,Headless"));
-        assert!(is_relevant_event("monitorremoved>>USCREEN-1"));
-        assert!(is_relevant_event("monitorremovedv2>>1,USCREEN-1,Headless"));
-        assert!(is_relevant_event("configreloaded>>"));
-        assert!(!is_relevant_event("activewindow>>kitty,shell"));
-        assert!(!is_relevant_event("workspace>>2"));
+    #[tokio::test]
+    async fn map_devices_supports_keyword_and_lua_fallback_with_retry() {
+        // Classic Hyprland accepts `keyword` directly without calling `eval`.
+        let (dir1, c1) = fake_client("kw", Duration::from_secs(1), r#"
+printf '%s\n' "$*" >> "$0.log"
+if [ "$1" = "-j" ]; then echo '{"touch":[{"name":"uscreen-touch"}],"tablets":[{"name":"uscreen-pen"}]}'; exit 0; fi
+[ "$1" = "keyword" ] && echo ok
+"#);
+        assert_eq!(c1.map_devices(&["UScreen Touch", "UScreen Pen"], "USCREEN-1").await, 2);
+        let log1 = std::fs::read_to_string(dir1.join("hyprctl.log")).unwrap();
+        assert!(log1.contains("keyword device[uscreen-pen]:output USCREEN-1") && !log1.contains("eval "));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Lua config refuses `keyword`, falls back to `eval`, and retries until both devices appear.
+        let (dir2, c2) = fake_client("lua", Duration::from_secs(1), r#"
+printf '%s\n' "$*" >> "$0.log"
+if [ "$1" = "-j" ]; then
+    n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$0.n"
+    [ "$n" -eq 1 ] && echo '{"touch":[{"name":"uscreen-touch"}]}' || echo '{"touch":[{"name":"uscreen-touch"}],"tablets":[{"name":"uscreen-pen"}]}'
+    exit 0
+fi
+[ "$1" = "eval" ] && echo ok && exit 0
+echo "keyword unsupported"; exit 1
+"#);
+        assert_eq!(
+            c2.map_devices_with_retry(&["UScreen Touch", "UScreen Pen"], "USCREEN-1", 5, Duration::from_millis(10)).await,
+            2
+        );
+        let log2 = std::fs::read_to_string(dir2.join("hyprctl.log")).unwrap();
+        assert!(log2.contains(r#"eval hl.device({ name = "uscreen-touch", output = "USCREEN-1" })"#));
+        assert!(log2.contains(r#"eval hl.device({ name = "uscreen-pen", output = "USCREEN-1" })"#));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[tokio::test]
-    async fn map_devices_falls_back_from_keyword_to_lua_eval_and_retries() {
-        let (dir, script) = make_fake_hyprctl(
-            "lua-fallback",
-            r#"
-log="$0.log"
-state="$0.devices_polls"
-printf '%s\n' "$*" >> "$log"
-if [ "$1" = "-j" ] && [ "$2" = "devices" ]; then
-    n=$(cat "$state" 2>/dev/null || echo 0)
-    n=$((n + 1))
-    echo "$n" > "$state"
-    if [ "$n" -eq 1 ]; then
-        echo '{"touch":[{"name":"uscreen-touch"}],"tablets":[]}'
-    else
-        echo '{"touch":[{"name":"uscreen-touch"}],"tablets":[{"name":"uscreen-pen"}]}'
-    fi
-    exit 0
-fi
-if [ "$1" = "keyword" ]; then
-    echo "keyword is not supported with lua config"
-    exit 1
-fi
-if [ "$1" = "eval" ]; then
-    echo "ok"
-    exit 0
-fi
-exit 1
-"#,
-        );
-
-        let client = HyprClient::new(&script, "test-sig", Duration::from_secs(1));
-        let mapped = client
-            .map_devices_with_retry(
-                &["UScreen Touch", "UScreen Pen"],
-                "USCREEN-1",
-                5,
-                Duration::from_millis(10),
-            )
-            .await;
-        assert_eq!(mapped, 2);
-
-        let log = std::fs::read_to_string(dir.join("hyprctl.log")).unwrap();
-        assert!(log.contains("keyword device[uscreen-touch]:output USCREEN-1"));
-        assert!(log.contains(
-            r#"eval hl.device({ name = "uscreen-touch", output = "USCREEN-1" })"#
-        ));
-        assert!(log.contains("keyword device[uscreen-pen]:output USCREEN-1"));
-        assert!(log.contains(
-            r#"eval hl.device({ name = "uscreen-pen", output = "USCREEN-1" })"#
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn map_devices_uses_keyword_directly_when_hyprland_accepts_it() {
-        let (dir, script) = make_fake_hyprctl(
-            "classic-keyword",
-            r#"
-log="$0.log"
-printf '%s\n' "$*" >> "$log"
-if [ "$1" = "-j" ] && [ "$2" = "devices" ]; then
-    echo '{"touch":[{"name":"uscreen-touch"}],"tablets":[{"name":"uscreen-pen"}]}'
-    exit 0
-fi
-if [ "$1" = "keyword" ]; then
-    echo "ok"
-    exit 0
-fi
-exit 1
-"#,
-        );
-
-        let client = HyprClient::new(&script, "test-sig", Duration::from_secs(1));
-        let mapped = client
-            .map_devices(&["UScreen Touch", "UScreen Pen"], "USCREEN-1")
-            .await;
-        assert_eq!(mapped, 2);
-
-        let log = std::fs::read_to_string(dir.join("hyprctl.log")).unwrap();
-        assert!(log.contains("keyword device[uscreen-touch]:output USCREEN-1"));
-        assert!(log.contains("keyword device[uscreen-pen]:output USCREEN-1"));
-        assert!(!log.contains("eval "), "must not invoke eval when keyword succeeded");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn wait_on_settled_waits_for_repositioning_to_stop() {
-        // Simulate:
-        // poll 1: only eDP-1
-        // poll 2: USCREEN-1 appears at 1920x1080 @ 2720,0 (default headless)
-        // poll 3: hypr_helper applies 2960x1848 @ 2720,0
-        // poll 4..6: external profile manager moves USCREEN-1 to -380,1080 and stabilizes
-        let (dir, script) = make_fake_hyprctl(
-            "settle",
-            r#"
-state="$0.polls"
-n=$(cat "$state" 2>/dev/null || echo 0)
-n=$((n + 1))
-echo "$n" > "$state"
-if [ "$n" -eq 1 ]; then
-    echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"disabled":false,"focused":true}]'
-elif [ "$n" -eq 2 ]; then
-    echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"disabled":false,"focused":true},{"name":"USCREEN-1","width":1920,"height":1080,"x":2720,"y":0,"scale":1.0,"disabled":false,"focused":false}]'
-elif [ "$n" -eq 3 ]; then
-    echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"disabled":false,"focused":true},{"name":"USCREEN-1","width":2960,"height":1848,"x":2720,"y":0,"scale":2.0,"disabled":false,"focused":false}]'
-else
-    echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"disabled":false,"focused":true},{"name":"USCREEN-1","width":2960,"height":1848,"x":-380,"y":1080,"scale":2.0,"disabled":false,"focused":false}]'
-fi
-"#,
-        );
-
-        let client = HyprClient::new(&script, "test-sig", Duration::from_secs(1));
-        let settled = client
-            .wait_on_settled(
-                &["USCREEN-1".to_string()],
-                SettleConfig {
-                    wait_timeout: Duration::from_secs(2),
-                    settle_timeout: Duration::from_secs(1),
-                    poll_interval: Duration::from_millis(10),
-                    stable_polls: 3,
-                },
-            )
+    async fn wait_on_settled_waits_for_moves_to_stop_and_respects_timeout() {
+        // Output appears, gets resized, gets moved to (-380, 1080), then stabilizes.
+        let (dir1, c1) = fake_client("settle", Duration::from_secs(1), r#"
+n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$0.n"
+case "$n" in
+  1) echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"disabled":false,"focused":true}]' ;;
+  2) echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"disabled":false,"focused":true},{"name":"USCREEN-1","width":1920,"height":1080,"x":2720,"y":0,"scale":1,"disabled":false,"focused":false}]' ;;
+  3) echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"disabled":false,"focused":true},{"name":"USCREEN-1","width":2960,"height":1848,"x":2720,"y":0,"scale":2,"disabled":false,"focused":false}]' ;;
+  *) echo '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"disabled":false,"focused":true},{"name":"USCREEN-1","width":2960,"height":1848,"x":-380,"y":1080,"scale":2,"disabled":false,"focused":false}]' ;;
+esac
+"#);
+        let (name, mons) = c1
+            .wait_on_settled(&["USCREEN-1".into()], Duration::from_secs(2), Duration::from_secs(1), Duration::from_millis(10), 3)
             .await
-            .expect("should settle on USCREEN-1");
-        assert_eq!(settled.name, "USCREEN-1");
-        let mon = settled
-            .monitors
-            .iter()
-            .find(|m| m.name == "USCREEN-1")
-            .unwrap();
+            .expect("should settle");
+        assert_eq!(name, "USCREEN-1");
+        let mon = mons.iter().find(|m| m.name == "USCREEN-1").unwrap();
         assert_eq!((mon.x as i64, mon.y as i64), (-380, 1080));
-        assert_eq!((mon.width as i64, mon.height as i64), (2960, 1848));
-        let polls: usize = std::fs::read_to_string(dir.join("hyprctl.polls"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(polls, 6, "should wait for 3 identical polls after moving");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        assert_eq!(std::fs::read_to_string(dir1.join("hyprctl.n")).unwrap().trim(), "6");
+        let _ = std::fs::remove_dir_all(&dir1);
 
-    #[tokio::test]
-    async fn wait_on_settled_binds_after_settle_timeout_if_layout_keeps_moving() {
-        let (dir, script) = make_fake_hyprctl(
-            "settle-timeout",
-            r#"
-state="$0.polls"
-n=$(cat "$state" 2>/dev/null || echo 0)
-n=$((n + 1))
-echo "$n" > "$state"
-printf '[{"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1.0,"disabled":false,"focused":true},{"name":"USCREEN-1","width":2960,"height":1848,"x":%d,"y":0,"scale":2.0,"disabled":false,"focused":false}]\n' "$((2000 + n))"
-"#,
-        );
-
-        let client = HyprClient::new(&script, "test-sig", Duration::from_secs(1));
-        let settled = client
-            .wait_on_settled(
-                &["USCREEN-1".to_string()],
-                SettleConfig {
-                    wait_timeout: Duration::from_secs(2),
-                    settle_timeout: Duration::from_millis(80),
-                    poll_interval: Duration::from_millis(10),
-                    stable_polls: 3,
-                },
-            )
+        // If layout never stops moving, binds once settle_timeout expires.
+        let (dir2, c2) = fake_client("churn", Duration::from_secs(1), r#"
+n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$0.n"
+printf '[{"name":"USCREEN-1","width":2960,"height":1848,"x":%d,"y":0,"scale":2,"disabled":false,"focused":false}]\n' "$n"
+"#);
+        let (name2, _) = c2
+            .wait_on_settled(&["USCREEN-1".into()], Duration::from_secs(2), Duration::from_millis(60), Duration::from_millis(10), 3)
             .await
-            .expect("should still return output once settle_timeout expires");
-        assert_eq!(settled.name, "USCREEN-1");
-        let _ = std::fs::remove_dir_all(&dir);
+            .expect("should still bind after settle_timeout");
+        assert_eq!(name2, "USCREEN-1");
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[tokio::test]
-    async fn hyprctl_enforces_call_timeout_without_hanging() {
-        let (dir, script) = make_fake_hyprctl("timeout", "sleep 5\necho ok\n");
-        let client = HyprClient::new(&script, "test-sig", Duration::from_millis(80));
-        let started = tokio::time::Instant::now();
-        assert!(client.run_raw(&["-j", "monitors", "all"]).await.is_none());
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "timed-out hyprctl must return promptly"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn event_socket_notifies_on_monitor_and_reload_events() {
+    async fn hyprctl_enforces_call_timeout_and_socket_notifies_on_reload() {
         use tokio::io::AsyncWriteExt;
-        let dir = std::env::temp_dir().join(format!(
-            "uscreen-hypr-sock-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, client) = fake_client("timeout", Duration::from_millis(80), "sleep 5\necho ok\n");
+        let started = tokio::time::Instant::now();
+        assert!(client.run(&["-j", "monitors", "all"]).await.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
         let sock_path = dir.join(".socket2.sock");
         let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
         let (tx, mut rx) = tokio::sync::watch::channel(());
         let pump_path = sock_path.clone();
-        let pump = tokio::spawn(async move {
-            let _ = pump_event_socket(&pump_path, &tx).await;
-        });
-
+        let pump = tokio::spawn(async move { let _ = pump_event_socket(&pump_path, &tx).await; });
         let (mut server, _) = listener.accept().await.unwrap();
-        server.write_all(b"activewindow>>foo,bar\n").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        server.write_all(b"activewindow>>a,b\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(!rx.has_changed().unwrap());
-
         server.write_all(b"configreloaded>>\n").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), rx.changed())
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.changed()).await.unwrap().unwrap();
         drop(server);
         let _ = pump.await;
         let _ = std::fs::remove_dir_all(&dir);

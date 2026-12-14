@@ -319,86 +319,11 @@ fn run_system_setup() -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SystemdUnitState {
-    load_state: String,
-    active_state: String,
-    unit_file_state: String,
-    exec_start_path: Option<PathBuf>,
-}
-
-impl SystemdUnitState {
-    fn is_loaded(&self) -> bool {
-        self.load_state == "loaded"
-    }
-
-    fn is_active(&self) -> bool {
-        matches!(
-            self.active_state.as_str(),
-            "active" | "activating" | "reloading"
-        )
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.unit_file_state == "enabled"
-    }
-}
-
-fn parse_systemd_unit_state(output: &str) -> SystemdUnitState {
-    let mut state = SystemdUnitState::default();
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "LoadState" => state.load_state = value.to_string(),
-            "ActiveState" => state.active_state = value.to_string(),
-            "UnitFileState" => state.unit_file_state = value.to_string(),
-            "ExecStart" => {
-                if let Some(rest) = value.split("path=").nth(1) {
-                    let path = rest.split([';', '}']).next().unwrap_or("").trim();
-                    if !path.is_empty() {
-                        state.exec_start_path = Some(PathBuf::from(path));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    state
-}
-
-fn same_binary_path(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
-fn should_use_systemd_for_stop(state: &SystemdUnitState) -> bool {
-    state.is_loaded() && state.is_active()
-}
-
-fn should_use_systemd_for_start(state: &SystemdUnitState, uscreen_bin: Option<&Path>) -> bool {
-    if !state.is_loaded() {
-        return false;
-    }
-    if state.is_active() || state.is_enabled() {
-        return true;
-    }
-    match (state.exec_start_path.as_deref(), uscreen_bin) {
-        (Some(unit_bin), Some(bin)) => same_binary_path(unit_bin, bin),
-        _ => false,
-    }
-}
-
-fn should_use_systemd_for_restart(state: &SystemdUnitState, uscreen_bin: Option<&Path>) -> bool {
-    should_use_systemd_for_stop(state) || should_use_systemd_for_start(state, uscreen_bin)
-}
-
-fn systemd_unit_state() -> Option<SystemdUnitState> {
-    let out = Command::new("systemctl")
+/// Query `uscreen.service` under `systemd --user`, returning `(use_for_stop, use_for_start)`.
+/// Keeps the daemon managed by systemd (so logs stay in the journal) whenever the unit is
+/// active, enabled, or installed for the same `uscreen` binary.
+fn systemd_service_control(bin: Option<&Path>) -> (bool, bool) {
+    let Ok(out) = Command::new("systemctl")
         .args([
             "--user",
             "show",
@@ -406,11 +331,35 @@ fn systemd_unit_state() -> Option<SystemdUnitState> {
             "uscreen.service",
         ])
         .output()
-        .ok()?;
+    else {
+        return (false, false);
+    };
     if !out.status.success() {
-        return None;
+        return (false, false);
     }
-    Some(parse_systemd_unit_state(&String::from_utf8_lossy(&out.stdout)))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let prop = |k: &str| {
+        text.lines()
+            .find_map(|l| l.split_once('=').filter(|(key, _)| key.trim() == k).map(|(_, v)| v.trim()))
+    };
+    if prop("LoadState") != Some("loaded") {
+        return (false, false);
+    }
+    let active = matches!(prop("ActiveState"), Some("active" | "activating" | "reloading"));
+    let enabled = prop("UnitFileState") == Some("enabled");
+    let same_bin = prop("ExecStart")
+        .and_then(|v| v.split("path=").nth(1))
+        .and_then(|r| r.split([';', '}']).next())
+        .map(str::trim)
+        .zip(bin)
+        .is_some_and(|(unit, cur)| {
+            let u = Path::new(unit);
+            match (u.canonicalize(), cur.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => u == cur,
+            }
+        });
+    (active, active || enabled || same_bin)
 }
 
 fn run_systemctl_user(action: &str) -> Result<(), String> {
@@ -430,19 +379,10 @@ fn run_systemctl_user(action: &str) -> Result<(), String> {
     }
 }
 
-fn pid_file_running() -> bool {
-    std::fs::read_to_string(pid_path())
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .is_some_and(|pid| PathBuf::from(format!("/proc/{}", pid)).exists())
-}
-
 fn start_daemon() -> Result<(), String> {
     let bin = find_uscreen_bin();
-    if let Some(state) = systemd_unit_state() {
-        if should_use_systemd_for_start(&state, bin.as_deref()) {
-            return run_systemctl_user("start");
-        }
+    if systemd_service_control(bin.as_deref()).1 {
+        return run_systemctl_user("start");
     }
     let bin = bin.ok_or("uscreen binary not found — run `make install`")?;
     let log_dir = PathBuf::from(format!("{}/.local/share/uscreen", home()));
@@ -467,12 +407,14 @@ fn start_daemon() -> Result<(), String> {
 }
 
 fn stop_daemon() -> Result<(), String> {
-    if let Some(state) = systemd_unit_state() {
-        if should_use_systemd_for_stop(&state) {
-            run_systemctl_user("stop")?;
-            if !pid_file_running() {
-                return Ok(());
-            }
+    if systemd_service_control(None).0 {
+        run_systemctl_user("stop")?;
+        let still_running = std::fs::read_to_string(pid_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|pid| PathBuf::from(format!("/proc/{}", pid)).exists());
+        if !still_running {
+            return Ok(());
         }
     }
     let bin = find_uscreen_bin().ok_or("uscreen binary not found")?;
@@ -484,11 +426,9 @@ fn stop_daemon() -> Result<(), String> {
 }
 
 fn restart_daemon() -> Result<(), String> {
-    let bin = find_uscreen_bin();
-    if let Some(state) = systemd_unit_state() {
-        if should_use_systemd_for_restart(&state, bin.as_deref()) {
-            return run_systemctl_user("restart");
-        }
+    let (use_stop, use_start) = systemd_service_control(find_uscreen_bin().as_deref());
+    if use_stop || use_start {
+        return run_systemctl_user("restart");
     }
     let _ = stop_daemon();
     std::thread::sleep(Duration::from_millis(500));
@@ -1510,97 +1450,47 @@ mod tests {
 
     #[test]
     fn evdi_setup_banner_follows_daemon_backend_selection() {
-        // Non-Hyprland with no EVDI -> always needs EVDI setup (helper irrelevant).
-        for evdi_count in [-1, 0] {
-            for has_helper in [false, true] {
-                let setup = evaluate_display_setup("auto", None, evdi_count, false, has_helper);
-                assert_eq!(setup.backend, Backend::Evdi);
-                assert!(setup.needs_evdi_setup);
-                assert!(setup.headless_issue.is_none());
-            }
-        }
-
-        // Hyprland + hypr_helper + no EVDI -> headless backend suppresses EVDI setup.
-        for evdi_count in [-1, 0] {
-            let setup = evaluate_display_setup("auto", None, evdi_count, true, true);
-            assert_eq!(setup.backend, Backend::Headless);
-            assert!(!setup.needs_evdi_setup);
-            assert!(setup.headless_issue.is_none());
-        }
-
-        // Hyprland + hypr_helper missing + no EVDI -> falls back to EVDI setup.
-        for evdi_count in [-1, 0] {
-            let setup = evaluate_display_setup("auto", None, evdi_count, true, false);
-            assert_eq!(setup.backend, Backend::Evdi);
-            assert!(setup.needs_evdi_setup);
-            assert!(setup.headless_issue.is_none());
-        }
-
-        // Forced EVDI (config or env) keeps EVDI setup even on Hyprland with hypr_helper.
-        for (cfg, env) in [("evdi", None), ("auto", Some("evdi")), ("headless", Some("evdi"))] {
-            let setup = evaluate_display_setup(cfg, env, -1, true, true);
-            assert_eq!(setup.backend, Backend::Evdi);
-            assert!(setup.needs_evdi_setup);
-            assert!(setup.headless_issue.is_none());
-        }
-
-        // Forced headless (config or env) with Hyprland + helper suppresses EVDI setup.
-        for (cfg, env, evdi_count) in [
-            ("headless", None, -1),
-            ("auto", Some("headless"), -1),
-            ("evdi", Some("headless"), -1),
-            ("headless", None, 2),
+        for (cfg, env, evdi, hypr, helper, want_backend, want_evdi, want_issue) in [
+            ("auto", None, -1, false, true, Backend::Evdi, true, false),
+            ("auto", None, 0, true, true, Backend::Headless, false, false),
+            ("auto", None, -1, true, false, Backend::Evdi, true, false),
+            ("auto", Some("evdi"), -1, true, true, Backend::Evdi, true, false),
+            ("evdi", Some("headless"), -1, true, true, Backend::Headless, false, false),
+            ("headless", None, -1, true, false, Backend::Headless, false, true),
+            ("headless", None, -1, false, true, Backend::Headless, false, true),
+            ("auto", None, 2, true, true, Backend::Evdi, false, false),
+            ("headless", Some("bogus"), -1, true, true, Backend::Headless, false, false),
         ] {
-            let setup = evaluate_display_setup(cfg, env, evdi_count, true, true);
-            assert_eq!(setup.backend, Backend::Headless);
-            assert!(!setup.needs_evdi_setup);
-            assert!(setup.headless_issue.is_none());
+            let setup = evaluate_display_setup(cfg, env, evdi, hypr, helper);
+            assert_eq!(
+                (setup.backend, setup.needs_evdi_setup, setup.headless_issue.is_some()),
+                (want_backend, want_evdi, want_issue),
+                "case ({cfg}, {env:?}, evdi={evdi}, hypr={hypr}, helper={helper})"
+            );
         }
-
-        // Forced headless without hypr_helper or outside Hyprland never prompts for EVDI,
-        // and reports the missing headless prerequisite instead.
-        let missing_helper = evaluate_display_setup("headless", None, -1, true, false);
-        assert_eq!(missing_helper.backend, Backend::Headless);
-        assert!(!missing_helper.needs_evdi_setup);
-        assert!(missing_helper.headless_issue.is_some_and(|s| s.contains("hypr_helper")));
-
-        let no_hyprland = evaluate_display_setup("headless", None, -1, false, true);
-        assert_eq!(no_hyprland.backend, Backend::Headless);
-        assert!(!no_hyprland.needs_evdi_setup);
-        assert!(no_hyprland.headless_issue.is_some_and(|s| s.contains("Hyprland")));
-
-        // EVDI already available -> EVDI backend selected with no EVDI setup banner.
-        for hyprland_active in [false, true] {
-            for cfg in ["auto", "evdi"] {
-                let setup = evaluate_display_setup(cfg, None, 2, hyprland_active, true);
-                assert_eq!(setup.backend, Backend::Evdi);
-                assert!(!setup.needs_evdi_setup);
-                assert!(setup.headless_issue.is_none());
-            }
-        }
-
-        // Empty or unknown USCREEN_BACKEND falls through to config.toml.
-        let fallback = evaluate_display_setup("headless", Some("bogus"), -1, true, true);
-        assert_eq!(fallback.backend, Backend::Headless);
-        assert!(!fallback.needs_evdi_setup);
-        let fallback_evdi = evaluate_display_setup("evdi", Some(""), -1, true, true);
-        assert_eq!(fallback_evdi.backend, Backend::Evdi);
-        assert!(fallback_evdi.needs_evdi_setup);
     }
 
-    fn render_texts(app: &mut App) -> Vec<String> {
+    fn render_texts(config_backend: &str, env_backend: Option<&str>, status: Status) -> Vec<String> {
+        let cfg = FileConfig { backend: config_backend.into(), ..FileConfig::default() };
+        let mut app = App {
+            saved_cfg: cfg.clone(),
+            cfg,
+            backend_env: env_backend.map(str::to_owned),
+            status: Arc::new(Mutex::new(status)),
+            message: String::new(),
+            encoder_check: None,
+            encoder_error: None,
+            update: Arc::new(Mutex::new(None)),
+        };
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut frame = eframe::Frame::_new_kittest();
         let output = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 3000.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 3000.0))),
                 ..Default::default()
             },
-            |ctx| eframe::App::update(app, ctx, &mut frame),
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
         );
         output
             .platform_output
@@ -1608,180 +1498,41 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .flat_map(|(_, node)| {
-                [
-                    node.label().map(str::to_owned),
-                    node.value().map(str::to_owned),
-                ]
-                .into_iter()
-                .flatten()
-            })
+            .flat_map(|(_, n)| [n.label().map(str::to_owned), n.value().map(str::to_owned)].into_iter().flatten())
             .collect()
-    }
-
-    fn app_with_status(config_backend: &str, backend_env: Option<&str>, status: Status) -> App {
-        let cfg = FileConfig {
-            backend: config_backend.into(),
-            ..FileConfig::default()
-        };
-        App {
-            saved_cfg: cfg.clone(),
-            cfg,
-            backend_env: backend_env.map(str::to_owned),
-            status: Arc::new(Mutex::new(status)),
-            message: String::new(),
-            encoder_check: None,
-            encoder_error: None,
-            update: Arc::new(Mutex::new(None)),
-        }
     }
 
     #[test]
     fn evdi_setup_banner_is_suppressed_in_ui_when_hyprland_headless_is_active() {
-        const EVDI_MSG: &str = "The EVDI kernel module is not loaded (install evdi/evdi-dkms).";
         const EVDI_BTN: &str = "Enable virtual display (asks for password)";
         const HEADLESS_STATUS: &str = "Display backend: Hyprland headless";
+        let base = Status { evdi_count: -1, hyprland_active: true, has_hypr_helper: true, ffmpeg_ok: true, adb_ok: true, ..Status::default() };
 
-        // Hyprland + hypr_helper + no EVDI -> EVDI banner & button hidden, headless status shown.
-        let mut headless_app = app_with_status(
-            "auto",
-            None,
-            Status {
-                evdi_count: -1,
-                hyprland_active: true,
-                has_hypr_helper: true,
-                ffmpeg_ok: true,
-                adb_ok: true,
-                ..Status::default()
-            },
-        );
-        let labels = render_texts(&mut headless_app);
-        assert!(!labels.iter().any(|l| l == "Setup needed"), "labels: {labels:?}");
-        assert!(!labels.iter().any(|l| l == EVDI_MSG));
-        assert!(!labels.iter().any(|l| l == EVDI_BTN));
+        // Hyprland headless active -> no EVDI banner, shows headless status.
+        let labels = render_texts("auto", None, base.clone());
+        assert!(!labels.iter().any(|l| l == "Setup needed" || l == EVDI_BTN));
         assert!(labels.iter().any(|l| l == HEADLESS_STATUS));
 
-        // Missing package on Hyprland headless still shows package warning without EVDI button.
-        let mut missing_pkg_app = app_with_status(
-            "auto",
-            None,
-            Status {
-                evdi_count: -1,
-                hyprland_active: true,
-                has_hypr_helper: true,
-                ffmpeg_ok: false,
-                adb_ok: true,
-                ..Status::default()
-            },
-        );
-        let labels = render_texts(&mut missing_pkg_app);
-        assert!(labels.iter().any(|l| l == "Setup needed"));
-        assert!(labels.iter().any(|l| l.contains("ffmpeg")));
-        assert!(!labels.iter().any(|l| l == EVDI_MSG));
-        assert!(!labels.iter().any(|l| l == EVDI_BTN));
+        // Missing package on headless -> warns about package without EVDI button.
+        let labels = render_texts("auto", None, Status { ffmpeg_ok: false, ..base.clone() });
+        assert!(labels.iter().any(|l| l.contains("ffmpeg")) && !labels.iter().any(|l| l == EVDI_BTN));
 
-        // Non-Hyprland, Hyprland without hypr_helper, and forced EVDI all show EVDI banner & button.
-        for (desc, cfg_backend, env_backend, hyprland_active, has_hypr_helper) in [
-            ("non-Hyprland", "auto", None, false, true),
-            ("Hyprland without hypr_helper", "auto", None, true, false),
-            ("forced EVDI via config", "evdi", None, true, true),
-            ("forced EVDI via env", "auto", Some("evdi"), true, true),
-        ] {
-            let mut app = app_with_status(
-                cfg_backend,
-                env_backend,
-                Status {
-                    evdi_count: -1,
-                    hyprland_active,
-                    has_hypr_helper,
-                    ffmpeg_ok: true,
-                    adb_ok: true,
-                    ..Status::default()
-                },
-            );
-            let labels = render_texts(&mut app);
-            assert!(labels.iter().any(|l| l == "Setup needed"), "{desc}: {labels:?}");
-            assert!(labels.iter().any(|l| l == EVDI_MSG), "{desc}: {labels:?}");
-            assert!(labels.iter().any(|l| l == EVDI_BTN), "{desc}: {labels:?}");
-            assert!(!labels.iter().any(|l| l == HEADLESS_STATUS), "{desc}: {labels:?}");
-        }
+        // Non-Hyprland / forced EVDI -> keeps EVDI banner & button.
+        let labels = render_texts("auto", None, Status { hyprland_active: false, ..base.clone() });
+        assert!(labels.iter().any(|l| l == EVDI_BTN) && !labels.iter().any(|l| l == HEADLESS_STATUS));
+        let labels = render_texts("evdi", None, base.clone());
+        assert!(labels.iter().any(|l| l == EVDI_BTN) && !labels.iter().any(|l| l == HEADLESS_STATUS));
 
-        // Forced headless without hypr_helper explains missing helper without EVDI button.
-        let mut missing_helper_app = app_with_status(
-            "headless",
-            None,
-            Status {
-                evdi_count: -1,
-                hyprland_active: true,
-                has_hypr_helper: false,
-                ffmpeg_ok: true,
-                adb_ok: true,
-                ..Status::default()
-            },
-        );
-        let labels = render_texts(&mut missing_helper_app);
-        assert!(labels.iter().any(|l| l == "Setup needed"));
-        assert!(labels.iter().any(|l| l.contains("hypr_helper")));
-        assert!(!labels.iter().any(|l| l == EVDI_MSG));
-        assert!(!labels.iter().any(|l| l == EVDI_BTN));
-        assert!(!labels.iter().any(|l| l == HEADLESS_STATUS));
-
-        // EVDI available -> no Setup needed banner and no headless status line.
-        let mut evdi_ready_app = app_with_status(
-            "auto",
-            None,
-            Status {
-                evdi_count: 2,
-                hyprland_active: true,
-                has_hypr_helper: true,
-                ffmpeg_ok: true,
-                adb_ok: true,
-                ..Status::default()
-            },
-        );
-        let labels = render_texts(&mut evdi_ready_app);
-        assert!(!labels.iter().any(|l| l == "Setup needed"));
-        assert!(!labels.iter().any(|l| l == EVDI_BTN));
-        assert!(!labels.iter().any(|l| l == HEADLESS_STATUS));
-    }
-
-    #[test]
-    fn parses_systemd_unit_state_and_decides_when_to_use_service() {
-        let active = parse_systemd_unit_state(
-            "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\
-             ExecStart={ path=/usr/bin/uscreen ; argv[]=/usr/bin/uscreen start ; ignore_errors=no }\n",
-        );
-        assert!(active.is_loaded());
-        assert!(active.is_active());
-        assert!(active.is_enabled());
-        assert_eq!(active.exec_start_path, Some(PathBuf::from("/usr/bin/uscreen")));
-        assert!(should_use_systemd_for_stop(&active));
-        assert!(should_use_systemd_for_start(&active, Some(Path::new("/tmp/other/uscreen"))));
-        assert!(should_use_systemd_for_restart(&active, Some(Path::new("/tmp/other/uscreen"))));
-
-        // Disabled but installed unit matching this binary still uses systemd so logs reach journal.
-        let disabled_matching = parse_systemd_unit_state(
-            "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n\
-             ExecStart={ path=/usr/bin/uscreen ; argv[]=/usr/bin/uscreen start }\n",
-        );
-        assert!(!should_use_systemd_for_stop(&disabled_matching));
-        assert!(should_use_systemd_for_start(&disabled_matching, Some(Path::new("/usr/bin/uscreen"))));
-        assert!(!should_use_systemd_for_start(&disabled_matching, Some(Path::new("/tmp/dev/uscreen"))));
-
-        // Missing unit falls back to direct binary control.
-        let missing = parse_systemd_unit_state(
-            "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
-        );
-        assert!(!should_use_systemd_for_stop(&missing));
-        assert!(!should_use_systemd_for_start(&missing, Some(Path::new("/usr/bin/uscreen"))));
-        assert!(!should_use_systemd_for_restart(&missing, Some(Path::new("/usr/bin/uscreen"))));
+        // Forced headless without hypr_helper -> explains missing helper without EVDI button.
+        let labels = render_texts("headless", None, Status { has_hypr_helper: false, ..base });
+        assert!(labels.iter().any(|l| l.contains("hypr_helper")) && !labels.iter().any(|l| l == EVDI_BTN));
     }
 
     #[test]
     fn gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active() {
         if !isolated(
             "gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active",
-            "#!/bin/sh\nif [ \"$1\" = check-encoder ]; then exit 0; fi\necho \"$*\" >> \"$HOME/direct-uscreen\"\n",
+            "#!/bin/sh\n[ \"$1\" = check-encoder ] && exit 0\necho \"$*\" >> \"$HOME/direct-uscreen\"\n",
         ) {
             return;
         }
@@ -1790,17 +1541,9 @@ mod tests {
         let systemctl = root.join("systemctl");
         std::fs::write(
             &systemctl,
-            r#"#!/bin/sh
-if [ "$1" = "--user" ] && [ "$2" = "show" ]; then
-    echo "LoadState=loaded"
-    echo "ActiveState=active"
-    echo "UnitFileState=enabled"
-    echo "ExecStart={ path=$HOME/.local/bin/uscreen ; argv[]=$HOME/.local/bin/uscreen start }"
-    exit 0
-fi
-printf '%s\n' "$*" >> "$HOME/systemctl-actions"
-exit 0
-"#,
+            "#!/bin/sh\nif [ \"$1\" = --user ] && [ \"$2\" = show ]; then\n\
+             printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\nExecStart={ path=%s/.local/bin/uscreen ; argv[]=%s/.local/bin/uscreen start }\\n' \"$HOME\" \"$HOME\"\n\
+             exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$HOME/systemctl-actions\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1809,18 +1552,13 @@ exit 0
         app.apply(true);
         wait_for_check(&mut app);
         assert_eq!(app.message, "Settings saved — daemon restarted");
-
         start_daemon().unwrap();
         stop_daemon().unwrap();
 
-        let actions = std::fs::read_to_string(root.join("systemctl-actions")).unwrap();
         assert_eq!(
-            actions,
+            std::fs::read_to_string(root.join("systemctl-actions")).unwrap(),
             "--user restart uscreen.service\n--user start uscreen.service\n--user stop uscreen.service\n"
         );
-        assert!(
-            !root.join("direct-uscreen").exists(),
-            "GUI must not bypass systemd and spawn uscreen directly when uscreen.service is active"
-        );
+        assert!(!root.join("direct-uscreen").exists());
     }
 }

@@ -1060,7 +1060,7 @@ async fn map_devices_on_hyprland(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
-) -> Option<crate::hyprland::SettledOutput> {
+) -> Option<(String, Option<(f64, f64, f64, f64)>)> {
     let settled = if pen_only {
         let all = crate::vdisplay::output_names(None);
         crate::hyprland::primary_output(&all).await
@@ -1068,15 +1068,16 @@ async fn map_devices_on_hyprland(
         let mine = crate::vdisplay::output_names(card);
         crate::hyprland::wait_on_settled(&mine, std::time::Duration::from_secs(10)).await
     };
-    let Some(settled) = settled else {
+    let Some((output, monitors)) = settled else {
         warn!("Hyprland has no output to map onto — touch and pen will address the whole desktop");
         return None;
     };
     let names = [ident.touch.as_str(), ident.pen.as_str()];
-    if crate::hyprland::map_devices_with_retry(&names, &settled.name).await < names.len() {
+    if crate::hyprland::map_devices_with_retry(&names, &output).await < names.len() {
         warn!("Hyprland did not list both input devices within 5s — mapping incomplete");
     }
-    Some(settled)
+    let area = crate::hyprland::output_area_from_monitors(&monitors, &output);
+    Some((output, area))
 }
 
 /// GNOME on Wayland: per-device settings keyed on the EDID triple; see
@@ -1145,58 +1146,34 @@ async fn map_devices_on_x11(
     Some(output)
 }
 
-struct MapResult {
-    output: Option<String>,
-    hypr_layout: Option<crate::hyprland::LayoutSnapshot>,
-}
-
 /// Map, then tell the pointer device where that output sits on the desktop.
 async fn map_and_note_area(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
     devices: &Arc<std::sync::Mutex<InjectDevices>>,
-) -> MapResult {
-    if crate::hyprland::active() {
-        let settled = map_devices_on_hyprland(pen_only, ident, card).await;
-        let area = settled
-            .as_ref()
-            .and_then(|s| crate::hyprland::output_area_from_monitors(&s.monitors, &s.name));
-        if let Ok(mut guard) = devices.lock() {
-            guard.pointer_area = match area {
-                Some((x, y, w, h)) => PointerArea::Region(x, y, w, h),
-                None => PointerArea::Suppressed,
-            };
+) -> Option<String> {
+    let hypr = crate::hyprland::active();
+    let (output, area) = if hypr {
+        match map_devices_on_hyprland(pen_only, ident, card).await {
+            Some((o, a)) => (Some(o), a),
+            None => (None, None),
         }
-        if let Some((x, y, w, h)) = area {
-            info!(
-                "Pointer area on the desktop: {:.0}%,{:.0}% + {:.0}%x{:.0}%",
-                x * 100.0, y * 100.0, w * 100.0, h * 100.0
-            );
-        }
-        return match settled {
-            Some(s) => MapResult {
-                output: Some(s.name),
-                hypr_layout: Some(s.layout),
-            },
-            None => MapResult {
-                output: None,
-                hypr_layout: None,
-            },
+    } else {
+        let output = map_devices_to_output(pen_only, ident, card).await;
+        let area = match output.as_deref() {
+            // Mapped to the output itself (xinput) or left to the desktop
+            // (GNOME): the pen's own coordinates are already the right ones.
+            Some(_) if crate::gnome::active() || crate::x11::active() => None,
+            Some(o) => output_area_on_desktop(o).await,
+            None => None,
         };
-    }
-
-    let output = map_devices_to_output(pen_only, ident, card).await;
-    let area = match output.as_deref() {
-        // Mapped to the output itself (xinput) or left to the desktop
-        // (GNOME): the pen's own coordinates are already the right ones.
-        Some(_) if crate::gnome::active() || crate::x11::active() => None,
-        Some(o) => output_area_on_desktop(o).await,
-        None => None,
+        (output, area)
     };
     if let Ok(mut guard) = devices.lock() {
         guard.pointer_area = match area {
             Some((x, y, w, h)) => PointerArea::Region(x, y, w, h),
+            None if hypr => PointerArea::Suppressed,
             None => PointerArea::Direct,
         };
     }
@@ -1206,10 +1183,7 @@ async fn map_and_note_area(
             x * 100.0, y * 100.0, w * 100.0, h * 100.0
         );
     }
-    MapResult {
-        output,
-        hypr_layout: None,
-    }
+    output
 }
 
 /// Where `output` sits on the desktop, as fractions of the whole desktop:
@@ -1477,45 +1451,24 @@ impl InputServer {
             let mut device_changes = crate::x11::device_changes();
             // Every mapping runs as a cancellable background job so a mode
             // switch, helper reconnect, or Hyprland monitor/reload event
-            // immediately cancels any stale wait and re-applies cleanly.
+            // cancels any stale wait and re-applies cleanly.
             tokio::spawn(async move {
                 let mut last_output: Option<String> = None;
-                let mut last_hypr_layout: Option<crate::hyprland::LayoutSnapshot> = None;
-                let mut active_job: Option<tokio::task::JoinHandle<MapResult>> = None;
-                let mut recheck_at: Option<tokio::time::Instant> = None;
-                let mut rechecks_left: u8 = 0;
-
-                let spawn_map = |pen_only: bool,
-                                 card: Option<u32>,
-                                 ident: &DeviceIdentity,
-                                 devices: &Arc<std::sync::Mutex<InjectDevices>>|
-                 -> Option<tokio::task::JoinHandle<MapResult>> {
+                let spawn_map = |pen_only: bool, card: Option<u32>| {
                     if !pen_only && card.is_none() {
                         return None;
                     }
-                    let ident = ident.clone();
+                    let ident = ident_map.clone();
                     let devices = devices.clone();
                     Some(tokio::spawn(async move {
                         map_and_note_area(pen_only, &ident, card, &devices).await
                     }))
                 };
 
-                if initial || card0.is_some() {
-                    active_job = spawn_map(initial, card0, &ident_map, &devices);
-                    rechecks_left = 2;
-                }
+                let mut active_job = spawn_map(initial, card0);
 
                 loop {
-                    #[derive(Clone, Copy)]
-                    enum Trigger {
-                        Mode,
-                        Card,
-                        HyprEvent,
-                        X11Output,
-                        Recheck,
-                    }
-
-                    let trigger = tokio::select! {
+                    let (reset_cursor, release_only) = tokio::select! {
                         res = async {
                             match active_job.as_mut() {
                                 Some(h) => h.await,
@@ -1523,42 +1476,16 @@ impl InputServer {
                             }
                         } => {
                             active_job = None;
-                            if let Ok(res) = res {
-                                last_output = res.output;
-                                last_hypr_layout = res.hypr_layout;
-                                // On Hyprland display mode, schedule a single delayed layout check
-                                // so a slow external monitor-profile daemon repositioning USCREEN-1
-                                // after initial binding still gets caught and re-bound.
-                                if hypr_active
-                                    && !*mode_rx.borrow()
-                                    && card_rx.borrow().is_some()
-                                    && last_hypr_layout.is_some()
-                                    && rechecks_left > 0
-                                {
-                                    recheck_at = Some(
-                                        tokio::time::Instant::now()
-                                            + std::time::Duration::from_millis(1500),
-                                    );
-                                }
-                            }
+                            if let Ok(output) = res { last_output = output; }
                             continue;
-                        }
-                        _ = async {
-                            match recheck_at {
-                                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                                None => std::future::pending().await,
-                            }
-                        } => {
-                            recheck_at = None;
-                            Trigger::Recheck
                         }
                         r = mode_rx.changed() => {
                             if r.is_err() { break; }
-                            Trigger::Mode
+                            (true, false)
                         }
                         r = card_rx.changed() => {
                             if r.is_err() { break; }
-                            Trigger::Card
+                            (!*mode_rx.borrow(), false)
                         }
                         r = async {
                             match hypr_changes.as_mut() {
@@ -1567,7 +1494,7 @@ impl InputServer {
                             }
                         } => {
                             if r.is_err() { hypr_changes = None; continue; }
-                            Trigger::HyprEvent
+                            (false, false)
                         }
                         r = async {
                             match output_changes.as_mut() {
@@ -1576,7 +1503,7 @@ impl InputServer {
                             }
                         } => {
                             if r.is_err() { output_changes = None; continue; }
-                            Trigger::X11Output
+                            (false, true)
                         }
                         r = async {
                             match device_changes.as_mut() {
@@ -1605,100 +1532,26 @@ impl InputServer {
 
                     let pen_only = *mode_rx.borrow();
                     let card = *card_rx.borrow();
-
-                    match trigger {
-                        Trigger::Recheck => {
-                            if !hypr_active || pen_only || card.is_none() || active_job.is_some() {
-                                continue;
-                            }
-                            let now_layout = crate::hyprland::monitors()
-                                .await
-                                .map(|all| crate::hyprland::layout_snapshot(&all));
-                            if now_layout.is_some() && now_layout != last_hypr_layout {
-                                rechecks_left = rechecks_left.saturating_sub(1);
-                                info!("Hyprland layout changed after binding — re-settling and re-binding input devices");
-                                active_job = spawn_map(pen_only, card, &ident_map, &devices);
-                            }
-                            continue;
-                        }
-                        Trigger::HyprEvent => {
-                            if !pen_only && card.is_none() {
-                                continue;
-                            }
-                            if let Some(h) = active_job.take() {
-                                h.abort();
-                            }
-                            recheck_at = None;
-                            rechecks_left = 2;
-                            info!(
-                                "Hyprland output/config event — re-applying input mapping ({}{})",
-                                if pen_only { "pen-only" } else { "second screen" },
-                                card.map(|c| format!(", card{}", c)).unwrap_or_default()
-                            );
-                            active_job = spawn_map(pen_only, card, &ident_map, &devices);
-                            continue;
-                        }
-                        Trigger::Mode => {
-                            if let Some(h) = active_job.take() {
-                                h.abort();
-                            }
-                            recheck_at = None;
-                            rechecks_left = 2;
-                            if let Ok(mut guard) = devices.lock() {
-                                guard.reset_for_mode_switch(hypr_active);
-                            }
-                            if !pen_only && card.is_none() {
-                                last_output = None;
-                                last_hypr_layout = None;
-                                info!("Mode is now second screen — waiting for virtual display to connect");
-                                continue;
-                            }
-                            info!(
-                                "Mode is now {} — remapping input devices{}",
-                                if pen_only { "pen-only" } else { "second screen" },
-                                card.map(|c| format!(" (card{})", c)).unwrap_or_default()
-                            );
-                            active_job = spawn_map(pen_only, card, &ident_map, &devices);
-                        }
-                        Trigger::Card => {
-                            if let Some(h) = active_job.take() {
-                                h.abort();
-                            }
-                            recheck_at = None;
-                            rechecks_left = 2;
-                            if !pen_only {
-                                if let Ok(mut guard) = devices.lock() {
-                                    guard.reset_for_mode_switch(hypr_active);
-                                }
-                                if card.is_none() {
-                                    last_output = None;
-                                    last_hypr_layout = None;
-                                    continue;
-                                }
-                            }
-                            info!(
-                                "Mode is now {} — remapping input devices{}",
-                                if pen_only { "pen-only" } else { "second screen" },
-                                card.map(|c| format!(" (card{})", c)).unwrap_or_default()
-                            );
-                            active_job = spawn_map(pen_only, card, &ident_map, &devices);
-                        }
-                        Trigger::X11Output => {
-                            if let Some(h) = active_job.take() {
-                                h.abort();
-                            }
-                            recheck_at = None;
-                            if let Ok(mut guard) = devices.lock() {
-                                guard.release_all();
-                            }
-                            info!(
-                                "Mode is now {} — remapping input devices{}",
-                                if pen_only { "pen-only" } else { "second screen" },
-                                card.map(|c| format!(" (card{})", c)).unwrap_or_default()
-                            );
-                            active_job = spawn_map(pen_only, card, &ident_map, &devices);
+                    if let Some(h) = active_job.take() {
+                        h.abort();
+                    }
+                    if let Ok(mut guard) = devices.lock() {
+                        if reset_cursor {
+                            guard.reset_for_mode_switch(hypr_active);
+                        } else if release_only {
+                            guard.release_all();
                         }
                     }
+                    if !pen_only && card.is_none() {
+                        last_output = None;
+                        continue;
+                    }
+                    info!(
+                        "Mode is now {} — remapping input devices{}",
+                        if pen_only { "pen-only" } else { "second screen" },
+                        card.map(|c| format!(" (card{})", c)).unwrap_or_default()
+                    );
+                    active_job = spawn_map(pen_only, card);
                 }
                 if let Some(h) = active_job {
                     h.abort();
