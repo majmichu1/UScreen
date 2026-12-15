@@ -138,6 +138,11 @@ pub struct FileConfig {
     /// reconnect to it by itself, so the tablet comes back as a screen
     /// without anyone typing an adb command. Empty disables that.
     pub wifi_address: String,
+    /// Which virtual-display backend to use: `"auto"` (default: Hyprland
+    /// headless outputs via `hypr_helper` when running under Hyprland with no
+    /// EVDI device available, otherwise EVDI), `"evdi"` (always EVDI), or
+    /// `"headless"` (always Hyprland headless outputs).
+    pub backend: String,
     /// Which adb connection to drive a tablet over: `"auto"` (USB when the
     /// cable is in, otherwise Wi-Fi), `"usb"` (never Wi-Fi) or `"wifi"`
     /// (never USB). One tablet that is reachable both ways counts once
@@ -186,6 +191,7 @@ impl Default for FileConfig {
             check_updates: true,
             max_tablets: TabletLimit::Auto,
             wifi_address: String::new(),
+            backend: "auto".into(),
             adb_transport: "auto".into(),
             vaapi_device: String::new(),
             tablets: std::collections::HashMap::new(),
@@ -222,6 +228,15 @@ impl Position {
     /// bring the screen up at all.
     pub fn parse_or_default(s: &str) -> Self {
         Self::parse(s).unwrap_or(Position::Right)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Position::Right => "right",
+            Position::Left => "left",
+            Position::Above => "above",
+            Position::Below => "below",
+        }
     }
 }
 
@@ -268,6 +283,15 @@ impl FileConfig {
         self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
         self.stream_scale = self.stream_scale.clamp(1, 4);
         self.max_tablets.sanitize();
+        if let Some(pref) = crate::vdisplay::BackendPreference::parse(&self.backend) {
+            self.backend = pref.as_str().into();
+        } else {
+            tracing::warn!(
+                "Unknown backend {:?} — falling back to \"auto\"",
+                self.backend
+            );
+            self.backend = "auto".into();
+        }
         if !matches!(self.adb_transport.as_str(), "auto" | "usb" | "wifi") {
             tracing::warn!(
                 "Unknown adb_transport {:?} — falling back to \"auto\"",

@@ -53,3 +53,6 @@ AGENTS.md
 target-deb12/
 __pycache__/
 *.pyc
+host/hypr/hypr_helper
+host/hypr/*-protocol.c
+host/hypr/*-client-protocol.h

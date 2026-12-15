@@ -2,13 +2,16 @@
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+#[path = "../../shared/backend.rs"]
+mod backend;
 #[path = "../../shared/tablet_limit.rs"]
 mod tablet_limit;
+use backend::Backend;
 use tablet_limit::TabletLimit;
 
 /// Mirror of the daemon's config file (~/.config/uscreen/config.toml).
@@ -36,6 +39,8 @@ struct FileConfig {
     /// GUI rewrites the whole file, so leaving this out wiped the Wi-Fi
     /// setup on every save.
     wifi_address: String,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
+    backend: String,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
     adb_transport: String,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
@@ -69,6 +74,7 @@ impl Default for FileConfig {
             check_updates: true,
             max_tablets: TabletLimit::Auto,
             wifi_address: String::new(),
+            backend: "auto".into(),
             adb_transport: "auto".into(),
             vaapi_device: String::new(),
             tablets: toml::value::Table::new(),
@@ -153,9 +159,56 @@ struct Status {
     tablet_model: String,
     /// -1 = evdi module not loaded, otherwise the device count
     evdi_count: i32,
+    hyprland_active: bool,
+    has_hypr_helper: bool,
     ffmpeg_ok: bool,
     adb_ok: bool,
     autostart: bool,
+}
+
+/// Result of evaluating the active display backend and setup requirements for
+/// the GUI, using the same preference and backend-selection rules as the daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplaySetup {
+    backend: Backend,
+    /// Whether to show the EVDI setup warning and "Enable virtual display" button.
+    needs_evdi_setup: bool,
+    /// Non-EVDI setup issue when the Hyprland headless backend was explicitly
+    /// requested but cannot run on this session.
+    headless_issue: Option<&'static str>,
+}
+
+fn evaluate_display_setup(
+    config_backend: &str,
+    env_backend: Option<&str>,
+    evdi_count: i32,
+    hyprland_active: bool,
+    has_hypr_helper: bool,
+) -> DisplaySetup {
+    let pref = backend::resolve_preference(None, env_backend, config_backend);
+    let has_evdi = evdi_count > 0;
+    let resolved = backend::resolve_backend(pref, has_evdi, hyprland_active, has_hypr_helper);
+    match resolved {
+        Backend::Evdi => DisplaySetup {
+            backend: Backend::Evdi,
+            needs_evdi_setup: !has_evdi,
+            headless_issue: None,
+        },
+        Backend::Headless => {
+            let headless_issue = if !has_hypr_helper {
+                Some("Hyprland headless backend is selected, but hypr_helper was not found (build it with `make build-hypr-helper`).")
+            } else if !hyprland_active {
+                Some("Hyprland headless backend is selected, but no running Hyprland session was detected.")
+            } else {
+                None
+            };
+            DisplaySetup {
+                backend: Backend::Headless,
+                needs_evdi_setup: false,
+                headless_issue,
+            }
+        }
+    }
 }
 
 fn home() -> String {
@@ -204,6 +257,8 @@ fn poll_status() -> Status {
         .ok()
         .and_then(|t| t.trim().parse::<i32>().ok())
         .unwrap_or(-1);
+    s.hyprland_active = backend::hyprland_active();
+    s.has_hypr_helper = backend::find_hypr_helper(None, None).is_some();
     s.ffmpeg_ok = command_exists("ffmpeg");
     s.autostart = autostart_enabled();
     s.adb_ok = command_exists("adb");
@@ -264,8 +319,72 @@ fn run_system_setup() -> Result<(), String> {
     }
 }
 
+/// Query `uscreen.service` under `systemd --user`, returning `(use_for_stop, use_for_start)`.
+/// Keeps the daemon managed by systemd (so logs stay in the journal) whenever the unit is
+/// active, enabled, or installed for the same `uscreen` binary.
+fn systemd_service_control(bin: Option<&Path>) -> (bool, bool) {
+    let Ok(out) = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState,ActiveState,UnitFileState,ExecStart",
+            "uscreen.service",
+        ])
+        .output()
+    else {
+        return (false, false);
+    };
+    if !out.status.success() {
+        return (false, false);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let prop = |k: &str| {
+        text.lines()
+            .find_map(|l| l.split_once('=').filter(|(key, _)| key.trim() == k).map(|(_, v)| v.trim()))
+    };
+    if prop("LoadState") != Some("loaded") {
+        return (false, false);
+    }
+    let active = matches!(prop("ActiveState"), Some("active" | "activating" | "reloading"));
+    let enabled = prop("UnitFileState") == Some("enabled");
+    let same_bin = prop("ExecStart")
+        .and_then(|v| v.split("path=").nth(1))
+        .and_then(|r| r.split([';', '}']).next())
+        .map(str::trim)
+        .zip(bin)
+        .is_some_and(|(unit, cur)| {
+            let u = Path::new(unit);
+            match (u.canonicalize(), cur.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => u == cur,
+            }
+        });
+    (active, active || enabled || same_bin)
+}
+
+fn run_systemctl_user(action: &str) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", action, "uscreen.service"])
+        .output()
+        .map_err(|e| format!("systemctl failed: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("systemctl --user {} uscreen.service failed: {}", action, out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
 fn start_daemon() -> Result<(), String> {
-    let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
+    let bin = find_uscreen_bin();
+    if systemd_service_control(bin.as_deref()).1 {
+        return run_systemctl_user("start");
+    }
+    let bin = bin.ok_or("uscreen binary not found — run `make install`")?;
     let log_dir = PathBuf::from(format!("{}/.local/share/uscreen", home()));
     let _ = std::fs::create_dir_all(&log_dir);
     let log = std::fs::File::create(log_dir.join("daemon.log")).map_err(|e| e.to_string())?;
@@ -288,12 +407,32 @@ fn start_daemon() -> Result<(), String> {
 }
 
 fn stop_daemon() -> Result<(), String> {
+    if systemd_service_control(None).0 {
+        run_systemctl_user("stop")?;
+        let still_running = std::fs::read_to_string(pid_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|pid| PathBuf::from(format!("/proc/{}", pid)).exists());
+        if !still_running {
+            return Ok(());
+        }
+    }
     let bin = find_uscreen_bin().ok_or("uscreen binary not found")?;
     Command::new(bin)
         .arg("stop")
         .output()
         .map_err(|e| format!("Failed to stop daemon: {}", e))?;
     Ok(())
+}
+
+fn restart_daemon() -> Result<(), String> {
+    let (use_stop, use_start) = systemd_service_control(find_uscreen_bin().as_deref());
+    if use_stop || use_start {
+        return run_systemctl_user("restart");
+    }
+    let _ = stop_daemon();
+    std::thread::sleep(Duration::from_millis(500));
+    start_daemon()
 }
 
 fn check_encoder(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Result<(), String> {
@@ -326,6 +465,7 @@ struct EncoderCheck {
 struct App {
     cfg: FileConfig,
     saved_cfg: FileConfig,
+    backend_env: Option<String>,
     status: Arc<Mutex<Status>>,
     message: String,
     encoder_check: Option<EncoderCheck>,
@@ -375,8 +515,9 @@ fn check_for_update() -> Option<String> {
 }
 
 impl App {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = FileConfig::load();
+        let backend_env = std::env::var("USCREEN_BACKEND").ok();
         let status = Arc::new(Mutex::new(Status::default()));
 
         let update = Arc::new(Mutex::new(None));
@@ -391,17 +532,20 @@ impl App {
 
         // Background poller: daemon + adb state every 2 seconds
         let status_bg = status.clone();
+        let repaint_ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || loop {
             let s = poll_status();
             if let Ok(mut guard) = status_bg.lock() {
                 *guard = s;
             }
+            repaint_ctx.request_repaint();
             std::thread::sleep(Duration::from_secs(2));
         });
 
         Self {
             saved_cfg: cfg.clone(),
             cfg,
+            backend_env,
             status,
             message: String::new(),
             encoder_check: None,
@@ -467,9 +611,7 @@ impl App {
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
-                    let _ = stop_daemon();
-                    std::thread::sleep(Duration::from_millis(500));
-                    match start_daemon() {
+                    match restart_daemon() {
                         Ok(_) => self.message = "Settings saved — daemon restarted".into(),
                         Err(e) => self.message = e,
                     }
@@ -544,9 +686,18 @@ impl eframe::App for App {
             ui.add_space(12.0);
 
             // ----- First-run system setup -----
-            let needs_setup = status.evdi_count <= 0;
+            let display_setup = evaluate_display_setup(
+                &self.saved_cfg.backend,
+                self.backend_env.as_deref(),
+                status.evdi_count,
+                status.hyprland_active,
+                status.has_hypr_helper,
+            );
             let missing_pkgs = !status.ffmpeg_ok || !status.adb_ok;
-            if needs_setup || missing_pkgs {
+            if display_setup.needs_evdi_setup
+                || display_setup.headless_issue.is_some()
+                || missing_pkgs
+            {
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(50, 38, 22))
                     .inner_margin(12.0)
@@ -570,7 +721,7 @@ impl eframe::App for App {
                                 pkgs.join(", ")
                             ));
                         }
-                        if needs_setup {
+                        if display_setup.needs_evdi_setup {
                             ui.label(if status.evdi_count < 0 {
                                 "The EVDI kernel module is not loaded (install evdi/evdi-dkms)."
                             } else {
@@ -583,6 +734,8 @@ impl eframe::App for App {
                                     Err(e) => self.message = e,
                                 }
                             }
+                        } else if let Some(issue) = display_setup.headless_issue {
+                            ui.label(issue);
                         }
                     });
                 ui.add_space(10.0);
@@ -618,6 +771,16 @@ impl eframe::App for App {
                             )
                             .weak()
                             .size(11.0),
+                        );
+                    }
+                    if display_setup.backend == Backend::Headless
+                        && display_setup.headless_issue.is_none()
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Display backend: Hyprland headless")
+                                .weak()
+                                .size(11.0),
                         );
                     }
                 });
@@ -1058,12 +1221,14 @@ mod tests {
             ("\"auto\"", toml::Value::String("auto".into())),
             ("3", toml::Value::Integer(3)),
         ] {
-            let source = format!("max_tablets = {mode}\nencoder = \"libx264\"\nfps = 30\n");
+            let source = format!("max_tablets = {mode}\nbackend = \"headless\"\nencoder = \"libx264\"\nfps = 30\n");
             let mut config: FileConfig = toml::from_str(&source).unwrap();
             assert_eq!(config.encoder, "libx264");
+            assert_eq!(config.backend, "headless");
             config.fps = 45;
             let saved = toml::Value::try_from(config).unwrap();
             assert_eq!(saved["max_tablets"], expected);
+            assert_eq!(saved["backend"], toml::Value::String("headless".into()));
             assert_eq!(saved["fps"].as_integer(), Some(45));
         }
     }
@@ -1097,6 +1262,7 @@ mod tests {
         App {
             cfg: FileConfig { encoder: encoder.into(), ..saved.clone() },
             saved_cfg: saved,
+            backend_env: None,
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
             encoder_check: None,
@@ -1140,6 +1306,7 @@ mod tests {
         let mut app = App {
             cfg: FileConfig { encoder: "h264_nvenc".into(), ..saved.clone() },
             saved_cfg: saved.clone(),
+            backend_env: None,
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
             encoder_check: None,
@@ -1279,5 +1446,119 @@ mod tests {
             assert_eq!(checkbox.is_disabled(), checking,
                 "Autostart must not stop the daemon underneath an in-flight Apply & restart");
         }
+    }
+
+    #[test]
+    fn evdi_setup_banner_follows_daemon_backend_selection() {
+        for (cfg, env, evdi, hypr, helper, want_backend, want_evdi, want_issue) in [
+            ("auto", None, -1, false, true, Backend::Evdi, true, false),
+            ("auto", None, 0, true, true, Backend::Headless, false, false),
+            ("auto", None, -1, true, false, Backend::Evdi, true, false),
+            ("auto", Some("evdi"), -1, true, true, Backend::Evdi, true, false),
+            ("evdi", Some("headless"), -1, true, true, Backend::Headless, false, false),
+            ("headless", None, -1, true, false, Backend::Headless, false, true),
+            ("headless", None, -1, false, true, Backend::Headless, false, true),
+            ("auto", None, 2, true, true, Backend::Evdi, false, false),
+            ("headless", Some("bogus"), -1, true, true, Backend::Headless, false, false),
+        ] {
+            let setup = evaluate_display_setup(cfg, env, evdi, hypr, helper);
+            assert_eq!(
+                (setup.backend, setup.needs_evdi_setup, setup.headless_issue.is_some()),
+                (want_backend, want_evdi, want_issue),
+                "case ({cfg}, {env:?}, evdi={evdi}, hypr={hypr}, helper={helper})"
+            );
+        }
+    }
+
+    fn render_texts(config_backend: &str, env_backend: Option<&str>, status: Status) -> Vec<String> {
+        let cfg = FileConfig { backend: config_backend.into(), ..FileConfig::default() };
+        let mut app = App {
+            saved_cfg: cfg.clone(),
+            cfg,
+            backend_env: env_backend.map(str::to_owned),
+            status: Arc::new(Mutex::new(status)),
+            message: String::new(),
+            encoder_check: None,
+            encoder_error: None,
+            update: Arc::new(Mutex::new(None)),
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 3000.0))),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .flat_map(|(_, n)| [n.label().map(str::to_owned), n.value().map(str::to_owned)].into_iter().flatten())
+            .collect()
+    }
+
+    #[test]
+    fn evdi_setup_banner_is_suppressed_in_ui_when_hyprland_headless_is_active() {
+        const EVDI_BTN: &str = "Enable virtual display (asks for password)";
+        const HEADLESS_STATUS: &str = "Display backend: Hyprland headless";
+        let base = Status { evdi_count: -1, hyprland_active: true, has_hypr_helper: true, ffmpeg_ok: true, adb_ok: true, ..Status::default() };
+
+        // Hyprland headless active -> no EVDI banner, shows headless status.
+        let labels = render_texts("auto", None, base.clone());
+        assert!(!labels.iter().any(|l| l == "Setup needed" || l == EVDI_BTN));
+        assert!(labels.iter().any(|l| l == HEADLESS_STATUS));
+
+        // Missing package on headless -> warns about package without EVDI button.
+        let labels = render_texts("auto", None, Status { ffmpeg_ok: false, ..base.clone() });
+        assert!(labels.iter().any(|l| l.contains("ffmpeg")) && !labels.iter().any(|l| l == EVDI_BTN));
+
+        // Non-Hyprland / forced EVDI -> keeps EVDI banner & button.
+        let labels = render_texts("auto", None, Status { hyprland_active: false, ..base.clone() });
+        assert!(labels.iter().any(|l| l == EVDI_BTN) && !labels.iter().any(|l| l == HEADLESS_STATUS));
+        let labels = render_texts("evdi", None, base.clone());
+        assert!(labels.iter().any(|l| l == EVDI_BTN) && !labels.iter().any(|l| l == HEADLESS_STATUS));
+
+        // Forced headless without hypr_helper -> explains missing helper without EVDI button.
+        let labels = render_texts("headless", None, Status { has_hypr_helper: false, ..base });
+        assert!(labels.iter().any(|l| l.contains("hypr_helper")) && !labels.iter().any(|l| l == EVDI_BTN));
+    }
+
+    #[test]
+    fn gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active() {
+        if !isolated(
+            "gui_controls_systemd_unit_instead_of_taking_over_when_service_is_active",
+            "#!/bin/sh\n[ \"$1\" = check-encoder ] && exit 0\necho \"$*\" >> \"$HOME/direct-uscreen\"\n",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(home());
+        let systemctl = root.join("systemctl");
+        std::fs::write(
+            &systemctl,
+            "#!/bin/sh\nif [ \"$1\" = --user ] && [ \"$2\" = show ]; then\n\
+             printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\nExecStart={ path=%s/.local/bin/uscreen ; argv[]=%s/.local/bin/uscreen start }\\n' \"$HOME\" \"$HOME\"\n\
+             exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$HOME/systemctl-actions\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        wait_for_check(&mut app);
+        assert_eq!(app.message, "Settings saved — daemon restarted");
+        start_daemon().unwrap();
+        stop_daemon().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("systemctl-actions")).unwrap(),
+            "--user restart uscreen.service\n--user start uscreen.service\n--user stop uscreen.service\n"
+        );
+        assert!(!root.join("direct-uscreen").exists());
     }
 }

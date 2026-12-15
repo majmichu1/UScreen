@@ -28,6 +28,23 @@ use tokio::signal;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendArg {
+    Auto,
+    Evdi,
+    Headless,
+}
+
+impl From<BackendArg> for vdisplay::BackendPreference {
+    fn from(arg: BackendArg) -> Self {
+        match arg {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Evdi => Self::Evdi,
+            BackendArg::Headless => Self::Headless,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "uscreen",
@@ -40,6 +57,11 @@ struct Cli {
 
     #[arg(long = "display")]
     display: Option<String>,
+
+    /// Virtual-display backend: auto (default: Hyprland headless when running
+    /// under Hyprland without EVDI, otherwise EVDI), evdi, or headless.
+    #[arg(long = "backend", value_enum)]
+    backend: Option<BackendArg>,
 
     /// Explicit EDID override. By default an EDID is generated at runtime
     /// for the configured (or tablet-reported) resolution.
@@ -134,7 +156,7 @@ async fn main() -> Result<()> {
         Some(Commands::Status) => show_status().await?,
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
-        Some(Commands::Doctor) => doctor::run().await?,
+        Some(Commands::Doctor) => doctor::run(cli.backend.map(Into::into), &cli.helper).await?,
         Some(Commands::CheckEncoder { encoder, vaapi_device, ten_bit }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
             if encoder.contains("vaapi") {
@@ -245,11 +267,53 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let quality = cli.quality.unwrap_or(file_cfg.quality);
     let stream_scale = cli.stream_scale.unwrap_or(file_cfg.stream_scale);
     let pen_only = cli.pen_only || file_cfg.pen_only;
-    let evdi_cards = vdisplay::evdi_cards();
+    let evdi_helper_path = find_helper(&cli.helper);
+    let hypr_helper_path = vdisplay::find_hypr_helper(&cli.helper, &evdi_helper_path);
+    let backend_env = std::env::var("USCREEN_BACKEND").ok();
+    let backend_pref = vdisplay::resolve_preference(
+        cli.backend.map(Into::into),
+        backend_env.as_deref(),
+        &file_cfg.backend,
+    );
+    let evdi_cards_present = vdisplay::evdi_cards();
+    let hypr_active = hyprland::active();
+    let backend = vdisplay::resolve_backend(
+        backend_pref,
+        !evdi_cards_present.is_empty(),
+        hypr_active,
+        hypr_helper_path.is_some(),
+    );
+    if backend_pref == vdisplay::BackendPreference::Auto
+        && evdi_cards_present.is_empty()
+        && hypr_active
+        && hypr_helper_path.is_none()
+    {
+        warn!(
+            "No EVDI device on Hyprland and hypr_helper was not found; falling back to EVDI \
+             (build hypr_helper with `make build-hypr-helper` to run without the evdi module)"
+        );
+    }
+    let helper_path = match backend {
+        vdisplay::Backend::Headless => {
+            let p = hypr_helper_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Hyprland headless backend requested, but hypr_helper was not found. \
+                     Build it with `make build-hypr-helper` (or pass `--helper /path/to/hypr_helper`), \
+                     or switch to `--backend evdi`."
+                )
+            })?;
+            info!("Using Hyprland headless backend via {}", p.display());
+            p
+        }
+        vdisplay::Backend::Evdi => evdi_helper_path,
+    };
+    vdisplay::set_active_backend(backend);
+    let evdi_cards = vdisplay::display_cards_for(backend);
     let slot_count = file_cfg.max_tablets.capacity(evdi_cards.len(), video_port, input_port);
 
     let cap_config = capture::CaptureConfig {
-        helper_path: find_helper(&cli.helper),
+        helper_path: helper_path.clone(),
+        backend,
         edid_path: cli.edid.clone(),
         encoder: encoder.clone(),
         fps,
@@ -511,7 +575,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         slot_count,
         evdi_cards,
         cap_template: capture::CaptureConfig {
-            helper_path: find_helper(&cli.helper),
+            helper_path: helper_path.clone(),
+            backend,
             edid_path: None,
             encoder: encoder.clone(),
             fps,
@@ -883,7 +948,15 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         instance + 1,
         video_port,
         input_port,
-        cfg.card.map(|c| format!(", EVDI card{}", c)).unwrap_or_default()
+        cfg.card
+            .map(|c| {
+                if vdisplay::is_headless_card(c) {
+                    format!(", headless output {}", vdisplay::headless_name(c))
+                } else {
+                    format!(", EVDI card{}", c)
+                }
+            })
+            .unwrap_or_default()
     );
     Some(ExtraSession {
         instance,
@@ -1419,6 +1492,43 @@ async fn app_running(serial: &str) -> Option<bool> {
     }
 }
 
+/// Resolve the foreground Android user to a numeric ID via `am get-current-user`.
+///
+/// Android 8.1 rejects `--user current` in `pm path` (requiring a numeric ID)
+/// and Android 9 looks up `USER_CURRENT` (-2) as a nonexistent user. Passing
+/// the resolved numeric user ID works across Android 8.1+ (minSdk 27) and
+/// detects apps installed only for a secondary foreground user; `None` lets
+/// callers fall back to the unqualified upstream probe.
+pub(crate) async fn current_android_user(serial: &str) -> Option<u32> {
+    let (code, text) = app_query(serial, &["am", "get-current-user"]).await?;
+    if code != 0 {
+        return None;
+    }
+    parse_android_user_id(&text)
+}
+
+/// Parse the numeric Android user ID printed by `am get-current-user`.
+/// Accepts only a plain non-negative decimal integer (after trimming); any
+/// warning text, sign, or non-numeric reply returns `None`.
+pub(crate) fn parse_android_user_id(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok()
+}
+
+fn package_probe_command(user: Option<u32>) -> String {
+    match user {
+        Some(id) => format!(
+            "pm path --user {id} com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\""
+        ),
+        None => format!(
+            "pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\""
+        ),
+    }
+}
+
 /// Installed for automatic launch, visible for manual use. A failed query can
 /// leave a previous observation intact but cannot admit a new tablet.
 async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
@@ -1427,7 +1537,8 @@ async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
     }
     // Legacy ADB shells can report a successful client exit even if the remote
     // operation failed or its output was interrupted. Check Android's exit code.
-    let command = format!("pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"");
+    let user = current_android_user(serial).await;
+    let command = package_probe_command(user);
     let (code, text) = app_query(serial, &[&command]).await?;
     if code != 0 {
         return None;
@@ -1963,6 +2074,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backend_setting_defaults_to_auto_and_sanitizes_unknown_values() {
+        for (source, expected) in [
+            ("", "auto"),
+            ("backend = \"evdi\"", "evdi"),
+            ("backend = \"headless\"", "headless"),
+            ("backend = \"HEADLESS\"", "headless"),
+            ("backend = \"unknown\"", "auto"),
+        ] {
+            let mut config: config::FileConfig = toml::from_str(source).unwrap();
+            config.sanitize();
+            assert_eq!(config.backend, expected, "source: {source}");
+        }
+    }
+
+    #[test]
     fn automatic_tablet_limit_is_default_and_numbers_round_trip() {
         for (source, expected) in [
             ("", toml::Value::String("auto".into())),
@@ -1995,6 +2121,32 @@ mod tests {
         assert_eq!(tablets, ["left", "s5e", "right"]);
         assert_eq!(pick_device(&tablets, Some("s5e")).as_deref(), Some("s5e"));
         assert_eq!(pick_device(&tablets, None).as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn android_user_id_parsing_accepts_only_non_negative_integers() {
+        assert_eq!(parse_android_user_id("0\n"), Some(0));
+        assert_eq!(parse_android_user_id("10\r\n"), Some(10));
+        assert_eq!(parse_android_user_id("  12  "), Some(12));
+        for invalid in ["", "   ", "-1", "+0", "current", "10 extra", "0\nwarning", "99999999999999999999"] {
+            assert_eq!(parse_android_user_id(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn package_probe_command_uses_numeric_user_or_falls_back_unqualified() {
+        assert_eq!(
+            package_probe_command(Some(0)),
+            format!("pm path --user 0 com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
+        assert_eq!(
+            package_probe_command(Some(10)),
+            format!("pm path --user 10 com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
+        assert_eq!(
+            package_probe_command(None),
+            format!("pm path com.uscreen; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"")
+        );
     }
 
     #[test]

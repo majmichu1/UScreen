@@ -37,9 +37,14 @@ Requirements that follow from the design:
   interfaces, and suppresses the on-screen keyboard.
 - **Hyprland** (since 1.2.7): the daemon switches the virtual output on with
   `hyprctl` when Hyprland leaves it off, and pins the pen and touch to it. A
-  monitor rule of your own for the output takes precedence. Written against
-  Hyprland's documented `hyprctl` interface and not yet confirmed on real
-  hardware — reports welcome in
+  monitor rule of your own for the output takes precedence. Where the `evdi`
+  kernel module cannot load (for example under Secure Boot with kernel
+  lockdown), UScreen can instead create a Hyprland headless output
+  (`USCREEN-1`, ...) and capture it with `wlr-screencopy` via `hypr_helper` —
+  chosen automatically when no EVDI device is present, or explicitly with
+  `--backend headless`, `backend = "headless"` in `config.toml`, or
+  `USCREEN_BACKEND=headless` (EVDI remains the default and fallback). Written
+  against Hyprland's documented `hyprctl` interface — reports welcome in
   [#19](https://github.com/majmichu1/UScreen/issues/19).
 - **COSMIC** (from 1.2.8): the daemon switches the virtual output on with
   `cosmic-randr`. Not yet confirmed on real hardware, see

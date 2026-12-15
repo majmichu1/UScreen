@@ -44,6 +44,9 @@ jobs:
       - name: Build EVDI helper
         run: make build-helper || echo "Skipped (libevdi headers not available)"
 
+      - name: Build Hyprland helper
+        run: make build-hypr-helper HYPR_HELPER=target/release/hypr_helper
+
       - name: Upload host binaries
         uses: actions/upload-artifact@v4
         with:
@@ -51,6 +54,7 @@ jobs:
           path: |
             target/release/uscreen
             target/release/uscreen-gui
+            target/release/hypr_helper
 
   build-android:
     name: Build Android APK

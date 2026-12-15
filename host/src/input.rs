@@ -727,6 +727,22 @@ impl Drop for UInputDevice {
     }
 }
 
+/// How the plain absolute pointer (`UScreen Pointer`) should map the pen's
+/// last position onto the desktop when the pen leaves proximity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointerArea {
+    /// Compositor maps the pointer directly to the target output (X11/GNOME),
+    /// so raw 0..65535 coordinates are already correct.
+    Direct,
+    /// Compositor spreads absolute pointers across the full desktop bounding
+    /// box (KWin/Hyprland): project into `(ox, oy, ow, oh)` fractions.
+    Region(f64, f64, f64, f64),
+    /// Output mapping is in flight or unavailable on a bounding-box desktop:
+    /// suppress pointer handoff rather than warping the cursor to the wrong
+    /// monitor (e.g. stale pen-only coordinates on the laptop screen).
+    Suppressed,
+}
+
 /// The pair of virtual input devices backing one tablet connection.
 struct InjectDevices {
     touch: Option<UInputDevice>,
@@ -745,7 +761,7 @@ struct InjectDevices {
     scroll_rest: (i32, i32),
     /// Sub-pixel remainder of pointer movement.
     rel_rest: (f64, f64),
-    last_pen_pos: (i32, i32),
+    last_pen_pos: Option<(i32, i32)>,
     /// Where the output the pen addresses sits on the desktop, as fractions
     /// of the whole desktop: (x, y, width, height).
     ///
@@ -755,7 +771,7 @@ struct InjectDevices {
     /// says — so parking it at the pen's own coordinates dropped the cursor
     /// somewhere else entirely, further left and lower the larger the rest
     /// of the desktop was (#18). Converting here puts it where the pen was.
-    pointer_area: Option<(f64, f64, f64, f64)>,
+    pointer_area: PointerArea,
     /// Bitmask of MT slots that currently have an active tracking ID
     /// (DOWN received, no matching UP yet). Bit N → slot N, up to slot 15.
     active_slots: u16,
@@ -795,6 +811,7 @@ impl InjectDevices {
             }
         }
         self.pen_proximity = false;
+        self.last_pen_pos = None;
 
         if self.pen_button {
             if let Some(ref mut dev) = self.pen {
@@ -817,6 +834,50 @@ impl InjectDevices {
         self.mouse_buttons = 0;
         self.rel_rest = (0.0, 0.0);
         self.scroll_rest = (0, 0);
+    }
+
+    /// Clear contacts, proximity, and pen/cursor handoff state on a mode
+    /// switch so pen-only coordinates cannot leak into display mode (or vice
+    /// versa) while the target output is coming up and settling.
+    fn reset_for_mode_switch(&mut self, suppress_pointer: bool) {
+        self.release_all();
+        if let Some(ref mut dev) = self.pen {
+            let _ = dev.emit(EV_KEY, BTN_TOUCH, 0);
+            let _ = dev.emit(EV_KEY, BTN_TOOL_PEN, 0);
+            let _ = dev.emit(EV_KEY, BTN_TOOL_RUBBER, 0);
+            let _ = dev.emit(EV_ABS, ABS_PRESSURE, 0);
+            let _ = dev.syn();
+        }
+        if suppress_pointer {
+            self.pointer_area = PointerArea::Suppressed;
+        }
+    }
+
+    /// Park the plain pointer at the pen's last position when the pen leaves
+    /// proximity, mapped into the target output's desktop region.
+    fn handoff_pointer(&mut self) {
+        let Some((px, py)) = self.last_pen_pos.take() else {
+            return;
+        };
+        let target = match self.pointer_area {
+            PointerArea::Region(ox, oy, ow, oh) => {
+                let u = px as f64 / COORD_MAX as f64;
+                let v = py as f64 / COORD_MAX as f64;
+                Some((
+                    ((ox + u * ow) * COORD_MAX as f64) as i32,
+                    ((oy + v * oh) * COORD_MAX as f64) as i32,
+                ))
+            }
+            PointerArea::Direct => Some((px, py)),
+            PointerArea::Suppressed => None,
+        };
+        if let Some((px, py)) = target {
+            if let Some(ref mut dev) = self.pointer {
+                let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
+                let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
+                let _ = dev.syn();
+            }
+        }
     }
 
     /// The touchpad-mode mouse, created on first use. `None` when uinput is
@@ -905,9 +966,6 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
 /// Setting the property directly takes effect immediately, and KWin persists it
 /// itself.
 async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Option<u32>) -> Option<String> {
-    if crate::hyprland::active() {
-        return map_devices_on_hyprland(pen_only, ident, card).await;
-    }
     if crate::gnome::active() {
         return map_devices_on_gnome(pen_only, ident, card).await;
     }
@@ -994,38 +1052,32 @@ async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Opt
 
 /// The Hyprland counterpart of the KWin mapping above. Only touch and pen are
 /// pinned: the pointer device is handled by `pointer_area` either way.
+///
+/// Waits until the target output exists and the surrounding monitor layout
+/// settles (e.g. after `hypr_helper` applies its mode and any monitor-profile
+/// daemon finishes moving the output) before binding by output name.
 async fn map_devices_on_hyprland(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
-) -> Option<String> {
-    let connectors = crate::vdisplay::evdi_connectors();
-    let output = if pen_only {
-        let all: Vec<String> = connectors.into_iter().map(|c| c.name).collect();
+) -> Option<(String, Option<(f64, f64, f64, f64)>)> {
+    let settled = if pen_only {
+        let all = crate::vdisplay::output_names(None);
         crate::hyprland::primary_output(&all).await
     } else {
-        let mine: Vec<String> = connectors
-            .into_iter()
-            .filter(|c| card.is_none_or(|want| c.card == want))
-            .map(|c| c.name)
-            .collect();
-        crate::hyprland::wait_on(&mine, std::time::Duration::from_secs(10)).await
+        let mine = crate::vdisplay::output_names(card);
+        crate::hyprland::wait_on_settled(&mine, std::time::Duration::from_secs(10)).await
     };
-    let Some(output) = output else {
+    let Some((output, monitors)) = settled else {
         warn!("Hyprland has no output to map onto — touch and pen will address the whole desktop");
         return None;
     };
     let names = [ident.touch.as_str(), ident.pen.as_str()];
-    for attempt in 0..20 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        if crate::hyprland::map_devices(&names, &output).await >= names.len() {
-            return Some(output);
-        }
+    if crate::hyprland::map_devices_with_retry(&names, &output).await < names.len() {
+        warn!("Hyprland did not list both input devices within 5s — mapping incomplete");
     }
-    warn!("Hyprland did not list both input devices within 5s — mapping incomplete");
-    Some(output)
+    let area = crate::hyprland::output_area_from_monitors(&monitors, &output);
+    Some((output, area))
 }
 
 /// GNOME on Wayland: per-device settings keyed on the EDID triple; see
@@ -1101,17 +1153,29 @@ async fn map_and_note_area(
     card: Option<u32>,
     devices: &Arc<std::sync::Mutex<InjectDevices>>,
 ) -> Option<String> {
-    let output = map_devices_to_output(pen_only, ident, card).await;
-    let area = match output.as_deref() {
-        Some(o) if crate::hyprland::active() => crate::hyprland::output_area(o).await,
-        // Mapped to the output itself (xinput) or left to the desktop
-        // (GNOME): the pen's own coordinates are already the right ones.
-        Some(_) if crate::gnome::active() || crate::x11::active() => None,
-        Some(o) => output_area_on_desktop(o).await,
-        None => None,
+    let hypr = crate::hyprland::active();
+    let (output, area) = if hypr {
+        match map_devices_on_hyprland(pen_only, ident, card).await {
+            Some((o, a)) => (Some(o), a),
+            None => (None, None),
+        }
+    } else {
+        let output = map_devices_to_output(pen_only, ident, card).await;
+        let area = match output.as_deref() {
+            // Mapped to the output itself (xinput) or left to the desktop
+            // (GNOME): the pen's own coordinates are already the right ones.
+            Some(_) if crate::gnome::active() || crate::x11::active() => None,
+            Some(o) => output_area_on_desktop(o).await,
+            None => None,
+        };
+        (output, area)
     };
     if let Ok(mut guard) = devices.lock() {
-        guard.pointer_area = area;
+        guard.pointer_area = match area {
+            Some((x, y, w, h)) => PointerArea::Region(x, y, w, h),
+            None if hypr => PointerArea::Suppressed,
+            None => PointerArea::Direct,
+        };
     }
     if let Some((x, y, w, h)) = area {
         info!(
@@ -1336,11 +1400,15 @@ impl InputServer {
                 mouse_buttons: 0,
                 scroll_rest: (0, 0),
                 rel_rest: (0.0, 0.0),
-                last_pen_pos: (0, 0),
+                last_pen_pos: None,
                 active_slots: 0,
                 pen_proximity: false,
                 pen_button: false,
-                pointer_area: None,
+                pointer_area: if crate::hyprland::active() {
+                    PointerArea::Suppressed
+                } else {
+                    PointerArea::Direct
+                },
             }
         })
         .await
@@ -1354,11 +1422,15 @@ impl InputServer {
             mouse_buttons: 0,
             scroll_rest: (0, 0),
             rel_rest: (0.0, 0.0),
-            last_pen_pos: (0, 0),
+            last_pen_pos: None,
             active_slots: 0,
             pen_proximity: false,
             pen_button: false,
-            pointer_area: None,
+            pointer_area: if crate::hyprland::active() {
+                PointerArea::Suppressed
+            } else {
+                PointerArea::Direct
+            },
         });
         let uinput = Arc::new(std::sync::Mutex::new(devices));
 
@@ -1373,23 +1445,66 @@ impl InputServer {
             let ident_map = ident.clone();
             let initial = *mode_rx.borrow_and_update();
             let card0 = *card_rx.borrow_and_update();
+            let hypr_active = crate::hyprland::active();
+            let mut hypr_changes = crate::hyprland::output_changes();
             let mut output_changes = crate::x11::output_changes();
             let mut device_changes = crate::x11::device_changes();
-            // The first mapping waits for the virtual display to be enabled
-            // like every later one, so it runs in the background rather than
-            // holding up the accept loop below.
+            // Every mapping runs as a cancellable background job so a mode
+            // switch, helper reconnect, or Hyprland monitor/reload event
+            // cancels any stale wait and re-applies cleanly.
             tokio::spawn(async move {
-                let mut last_output = map_and_note_area(initial, &ident_map, card0, &devices).await;
+                let mut last_output: Option<String> = None;
+                let spawn_map = |pen_only: bool, card: Option<u32>| {
+                    if !pen_only && card.is_none() {
+                        return None;
+                    }
+                    let ident = ident_map.clone();
+                    let devices = devices.clone();
+                    Some(tokio::spawn(async move {
+                        map_and_note_area(pen_only, &ident, card, &devices).await
+                    }))
+                };
+
+                let mut active_job = spawn_map(initial, card0);
+
                 loop {
-                    tokio::select! {
-                        r = mode_rx.changed() => { if r.is_err() { break; } }
-                        r = card_rx.changed() => { if r.is_err() { break; } }
+                    let (reset_cursor, release_only) = tokio::select! {
+                        res = async {
+                            match active_job.as_mut() {
+                                Some(h) => h.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            active_job = None;
+                            if let Ok(output) = res { last_output = output; }
+                            continue;
+                        }
+                        r = mode_rx.changed() => {
+                            if r.is_err() { break; }
+                            (true, false)
+                        }
+                        r = card_rx.changed() => {
+                            if r.is_err() { break; }
+                            (!*mode_rx.borrow(), false)
+                        }
+                        r = async {
+                            match hypr_changes.as_mut() {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if r.is_err() { hypr_changes = None; continue; }
+                            (false, false)
+                        }
                         r = async {
                             match output_changes.as_mut() {
                                 Some(rx) => rx.changed().await,
                                 None => std::future::pending().await,
                             }
-                        } => { if r.is_err() { output_changes = None; continue; } }
+                        } => {
+                            if r.is_err() { output_changes = None; continue; }
+                            (false, true)
+                        }
                         r = async {
                             match device_changes.as_mut() {
                                 Some(rx) => rx.changed().await,
@@ -1413,22 +1528,33 @@ impl InputServer {
                             }
                             continue;
                         }
-                    }
+                    };
+
                     let pen_only = *mode_rx.borrow();
                     let card = *card_rx.borrow();
-                    if let Ok(mut guard) = devices.lock() {
-                        guard.release_all();
+                    if let Some(h) = active_job.take() {
+                        h.abort();
                     }
-                    // Leaving display mode tears the virtual output down and
-                    // entering it brings the output back. map_devices_to_output
-                    // waits for the output it needs to actually be enabled, so
-                    // a mode change during the wait simply restarts it.
+                    if let Ok(mut guard) = devices.lock() {
+                        if reset_cursor {
+                            guard.reset_for_mode_switch(hypr_active);
+                        } else if release_only {
+                            guard.release_all();
+                        }
+                    }
+                    if !pen_only && card.is_none() {
+                        last_output = None;
+                        continue;
+                    }
                     info!(
                         "Mode is now {} — remapping input devices{}",
                         if pen_only { "pen-only" } else { "second screen" },
                         card.map(|c| format!(" (card{})", c)).unwrap_or_default()
                     );
-                    last_output = map_and_note_area(pen_only, &ident_map, card, &devices).await;
+                    active_job = spawn_map(pen_only, card);
+                }
+                if let Some(h) = active_job {
+                    h.abort();
                 }
             });
         }
@@ -1764,29 +1890,13 @@ fn handle_event(
                 if ok {
                     // Lift included: its position is the last the pen was seen at.
                     if matches!(action, 0..=3) {
-                        guard.last_pen_pos = (abs_x, abs_y);
+                        guard.last_pen_pos = Some((abs_x, abs_y));
                     }
                     // Leaving proximity hides the tablet cursor, so hand the
                     // position to the plain pointer and let an ordinary cursor
                     // stay where the pen last was.
                     if action == 4 {
-                        let (px, py) = guard.last_pen_pos;
-                        let (px, py) = match guard.pointer_area {
-                            Some((ox, oy, ow, oh)) => {
-                                let u = px as f64 / COORD_MAX as f64;
-                                let v = py as f64 / COORD_MAX as f64;
-                                (
-                                    ((ox + u * ow) * COORD_MAX as f64) as i32,
-                                    ((oy + v * oh) * COORD_MAX as f64) as i32,
-                                )
-                            }
-                            None => (px, py),
-                        };
-                        if let Some(ref mut dev) = guard.pointer {
-                            let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
-                            let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
-                            let _ = dev.syn();
-                        }
+                        guard.handoff_pointer();
                     }
                     match action {
                         0 | 3 => guard.pen_proximity = true,
@@ -2078,5 +2188,71 @@ mod tests {
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(f.last().unwrap(), &vec![(EV_KEY, BTN_TOOL_RUBBER, 0)]);
+    }
+
+    #[test]
+    fn mode_switch_resets_pen_only_cursor_state_and_suppresses_stale_handoff() {
+        let (pen_dev, pen_path) = device_over_file("modeswitch-pen");
+        let (ptr_dev, ptr_path) = device_over_file("modeswitch-ptr");
+        let mut devs = InjectDevices {
+            touch: None,
+            pen: Some(pen_dev),
+            pointer: Some(ptr_dev),
+            mouse: None,
+            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
+            mouse_product: PRODUCT_TOUCHPAD,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: Some((30_000, 40_000)),
+            pointer_area: PointerArea::Region(0.0, 0.0, 1.0, 1.0), // eDP-1 in pen-only mode
+            active_slots: 0,
+            pen_proximity: true,
+            pen_button: true,
+        };
+
+        // Switching from pen-only to display mode on Hyprland clears proximity,
+        // button state, last_pen_pos, and suppresses pointer handoff until the
+        // new output settles.
+        devs.reset_for_mode_switch(true);
+        assert!(!devs.pen_proximity);
+        assert!(!devs.pen_button);
+        assert_eq!(devs.last_pen_pos, None);
+        assert_eq!(devs.pointer_area, PointerArea::Suppressed);
+
+        // A hover-exit during the transition must not warp the pointer onto eDP-1.
+        devs.handoff_pointer();
+        devs.last_pen_pos = Some((10_000, 20_000));
+        devs.handoff_pointer();
+        assert!(frames(&ptr_path).is_empty(), "suppressed pointer handoff must emit no events");
+
+        // Once USCREEN-1 settles at a region (e.g. below eDP-1), handoff projects
+        // into that region and consumes last_pen_pos.
+        devs.pointer_area = PointerArea::Region(0.0, 0.5, 0.5, 0.5);
+        devs.last_pen_pos = Some((COORD_MAX / 2, COORD_MAX / 2));
+        devs.handoff_pointer();
+        assert_eq!(devs.last_pen_pos, None);
+        // A second stray hover-exit without a fresh pen sample emits nothing.
+        devs.handoff_pointer();
+
+        let pen_frames = frames(&pen_path);
+        let ptr_frames = frames(&ptr_path);
+        let _ = std::fs::remove_file(&pen_path);
+        let _ = std::fs::remove_file(&ptr_path);
+
+        assert!(
+            pen_frames.iter().any(|f| f.contains(&(EV_KEY, BTN_TOOL_PEN, 0))
+                && f.contains(&(EV_KEY, BTN_TOUCH, 0))),
+            "mode switch must leave pen proximity cleanly"
+        );
+        assert!(
+            pen_frames.iter().any(|f| f.contains(&(EV_KEY, BTN_STYLUS, 0))),
+            "mode switch must release held stylus button"
+        );
+        assert_eq!(ptr_frames.len(), 1);
+        let expected_x = ((0.0 + 0.5 * 0.5) * COORD_MAX as f64) as i32;
+        let expected_y = ((0.5 + 0.5 * 0.5) * COORD_MAX as f64) as i32;
+        assert!((ptr_frames[0][0].2 - expected_x).abs() <= 1);
+        assert!((ptr_frames[0][1].2 - expected_y).abs() <= 1);
     }
 }
