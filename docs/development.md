@@ -4,9 +4,13 @@
 
 Dependencies: Rust (stable), gcc, `pkg-config`, `libdrm` headers, `ffmpeg`,
 `adb`, and either the `evdi` kernel module + `libevdi` headers or (for the
-Hyprland headless backend) `wayland-scanner`, `wayland-client` headers, and
-`wlr-protocols` (or `WLR_SCREENCOPY_XML=/path/to/wlr-screencopy-unstable-v1.xml`). See
-[installation.md](installation.md) for the per-distribution package names.
+Hyprland headless backend) `wayland-scanner` and `wayland-client` headers
+(`libwayland-dev` on Debian/Ubuntu). See [installation.md](installation.md)
+for the per-distribution package names.
+
+The helper uses the system `wlr-protocols` XML when available and falls back
+to the unmodified MIT-licensed copy in `host/hypr/`. Set `WLR_SCREENCOPY_XML`
+to a file path to override both.
 
 ```bash
 make build            # available C helper(s) + Rust daemon + GUI
