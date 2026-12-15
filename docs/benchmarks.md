@@ -48,6 +48,42 @@ Split of the ~22 ms H.264 figure: tablet decode+render ≈ 15 ms, USB/adb hop
 per megapixel, which is why `stream_scale = 2` (a quarter of the pixels)
 brought p50 from 22 ms to 16 ms at the cost of softer text.
 
+### Bitrate cap under sustained motion
+
+The figures above come from a mostly static desktop, where the stream stays
+far below the `bitrate` cap. With the whole tablet screen changing every
+frame, the cap is what the stream runs at, and it shows in the tablet's
+decode time. Measured on a second setup:
+
+| | |
+| --- | --- |
+| Date | 2026-12-15 |
+| UScreen | 1.2.20 |
+| Host | Laptop, Intel Iris Xe (mutter's primary GPU) + NVIDIA GeForce RTX 3060 Laptop GPU, Ubuntu 26.04 with GNOME 50.1 on Wayland, kernel 7.0 |
+| Tablet | Samsung Galaxy Tab S8 (Snapdragon 8 Gen 1), 2560×1600 @ 90 Hz, Android 16 |
+| Link | adb over USB 2.0 |
+| Stream | 2560×1600, HEVC Main10 (`hevc_nvenc`, `ten_bit = true`) |
+| Content | a browser animation filling the tablet at 90 frames/s; six 5-second windows per row |
+
+| `fps` | `quality` | `bitrate` cap | stream | encode→display p50 | p95 | decode+render p50 | p95 | wire |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 90 | 12 | 60000 | 57–59 Mbps | 18.0–18.3 ms | 35–41 ms | 12.5–12.8 ms | 26–35 ms | 5.2–5.7 ms |
+| 90 | 18 | 60000 | 56 Mbps | 17.9–18.4 ms | 45–50 ms | 12.6–12.8 ms | 35–39 ms | 5.3–5.7 ms |
+| 90 | 18 | 20000 | 19.4–19.6 Mbps | 14.7–15.0 ms | 20.0–20.7 ms | 10.5–10.7 ms | 14.5–15.2 ms | 4.1–4.3 ms |
+| 60 | 18 | 20000 | 19.3–19.7 Mbps | 15.9–16.2 ms | 25.7–27.4 ms | 11.4–11.8 ms | 17.7–19.3 ms | 4.2–4.6 ms |
+
+Under motion both `quality = 12` and `quality = 18` reach the cap, so the cap,
+not `quality`, decides how large each frame is: about 80 KB at 60 Mbps and
+90 fps, about 27 KB at 20 Mbps. The decoder's tail follows that size: its p95
+goes from about 15 ms at the 20 Mbps cap to 26–39 ms at the 60 Mbps cap. At
+the same cap, 60 fps was worse than 90 fps because each frame is larger (about
+40 KB). The capture kept up with the target in every row (89–90 frames/s at
+90 fps, 60 at 60 fps).
+
+One tablet only, and a Snapdragon 8 Gen 1 is a generation older than the
+reference one. Before raising `bitrate`, watch the `decode+render` p95 in the
+daemon log with something moving on the tablet.
+
 ### USB vs Wi-Fi (H.264, quiet link)
 
 | | USB | Wi-Fi, no radio lock | Wi-Fi, with lock (1.0.0+) |
