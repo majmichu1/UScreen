@@ -75,6 +75,11 @@ help the next Linux user find it.
 | Bazzite, KDE Plasma 6 Wayland, NVIDIA RTX 5060 | Galaxy Tab S9 Ultra, Android 14 | works — reference setup, all benchmarks |
 | Arch Linux, KDE Plasma Wayland | — | works — externally verified on a real system twice: the v1.0.2 installer ([report](https://github.com/majmichu1/UScreen/issues/2#issuecomment-5478643599)) and the v1.1.0 PKGBUILD via `makepkg -si`, with menu entry, tray and settings working out of the box ([report](https://github.com/majmichu1/UScreen/issues/3#issuecomment-5494961262)) |
 | Fedora 44, KDE Plasma | Galaxy Tab S9 FE | works — "near perfectly", external report ([discussion #7](https://github.com/majmichu1/UScreen/discussions/7)) |
+| Ubuntu 26.04, GNOME Wayland, Intel | Galaxy Tab A9+ | works — touch mapped automatically, pen not tried ([report](https://github.com/majmichu1/UScreen/issues/28)) |
+| Fedora 45, KDE Plasma, NVIDIA GTX 1080 Ti | Lenovo TB-X306F, Android 10 | works — 1.2.20 `.rpm` ([report](https://github.com/majmichu1/UScreen/issues/78)) |
+| Linux Mint 22.3, i3 (X11), AMD | Google Pixel 8a | works — touch only; needed evdi built for the running kernel ([report](https://github.com/majmichu1/UScreen/issues/72)) |
+| CachyOS, KDE Plasma Wayland, Intel | Galaxy Tab S7, S Pen | works — higher latency on this setup (~127 ms) ([report](https://github.com/majmichu1/UScreen/issues/68)) |
+| Omarchy, Hyprland, Intel | Galaxy Tab S7+, S Pen | works — over USB ([report](https://github.com/majmichu1/UScreen/issues/56)) |
 | Debian 12 · Fedora 42 · openSUSE Tumbleweed | — | packages install and run (container-tested, no tablet) |
 
 Any Android 8.1+ tablet with a hardware H.264 decoder should work — the
