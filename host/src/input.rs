@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::time::{Duration, Instant};
 use tokio_tungstenite::{accept_async_with_config, tungstenite::protocol::WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
@@ -724,6 +725,30 @@ impl Drop for UInputDevice {
     }
 }
 
+// Android can send HOVER_EXIT immediately before DOWN. Give that transition
+// time to finish, but also recover if a real exit never arrives.
+const PEN_EXIT_GRACE: Duration = Duration::from_millis(40);
+const PEN_HOVER_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PenState {
+    Out,
+    Contact,
+    Hover(Instant),
+    Exiting(Instant),
+}
+
+impl PenState {
+    fn deadline(self, finger_down: bool) -> Option<Instant> {
+        match self {
+            Self::Hover(at) if !finger_down => Some(at + PEN_HOVER_TIMEOUT),
+            Self::Hover(at) | Self::Exiting(at) => Some(at + PEN_EXIT_GRACE),
+            // A stationary long press may send no motion events.
+            Self::Contact | Self::Out => None,
+        }
+    }
+}
+
 /// The pair of virtual input devices backing one tablet connection.
 struct InjectDevices {
     touch: Option<UInputDevice>,
@@ -756,13 +781,59 @@ struct InjectDevices {
     /// Bitmask of MT slots that currently have an active tracking ID
     /// (DOWN received, no matching UP yet). Bit N → slot N, up to slot 15.
     active_slots: u16,
-    pen_proximity: bool,
+    pen_state: PenState,
     /// S Pen side button currently held (BTN_STYLUS). Tracked so a held
     /// button is released cleanly if the connection drops.
     pen_button: bool,
 }
 
 impl InjectDevices {
+    fn release_pen(&mut self) {
+        if self.pen_state != PenState::Out {
+            if let Some(ref mut dev) = self.pen {
+                if let Err(e) = dev.inject_pen(0, 0, 0, 0, 0, 4, false) {
+                    warn!("Failed to release pen: {}", e);
+                }
+            }
+            self.pen_state = PenState::Out;
+        }
+        if self.pen_button {
+            if let Some(ref mut dev) = self.pen {
+                let _ = dev.emit(EV_KEY, BTN_STYLUS, 0);
+                let _ = dev.syn();
+            }
+        }
+        self.pen_button = false;
+    }
+
+    fn expire_pen(&mut self, now: Instant, finger_down: bool) {
+        if self.pen_state.deadline(finger_down).is_some_and(|at| now >= at) {
+            self.release_pen();
+            self.handoff_pointer();
+        }
+    }
+
+    // Park the ordinary cursor where the pen actually left proximity.
+    fn handoff_pointer(&mut self) {
+        let (px, py) = self.last_pen_pos;
+        let (px, py) = match self.pointer_area {
+            Some((ox, oy, ow, oh)) => {
+                let u = px as f64 / COORD_MAX as f64;
+                let v = py as f64 / COORD_MAX as f64;
+                (
+                    ((ox + u * ow) * COORD_MAX as f64) as i32,
+                    ((oy + v * oh) * COORD_MAX as f64) as i32,
+                )
+            }
+            None => (px, py),
+        };
+        if let Some(ref mut dev) = self.pointer {
+            let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
+            let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
+            let _ = dev.syn();
+        }
+    }
+
     /// Release all active contacts cleanly before the connection closes.
     /// Without this, a stuck MT slot or a pen left in proximity causes
     /// the next connection to inherit phantom input events.
@@ -782,24 +853,7 @@ impl InjectDevices {
         }
         self.active_slots = 0;
 
-        if self.pen_proximity {
-            if let Some(ref mut dev) = self.pen {
-                let _ = dev.emit(EV_KEY, BTN_TOUCH, 0);
-                let _ = dev.emit(EV_KEY, BTN_TOOL_PEN, 0);
-                let _ = dev.emit(EV_KEY, BTN_TOOL_RUBBER, 0);
-                let _ = dev.emit(EV_ABS, ABS_PRESSURE, 0);
-                let _ = dev.syn();
-            }
-        }
-        self.pen_proximity = false;
-
-        if self.pen_button {
-            if let Some(ref mut dev) = self.pen {
-                let _ = dev.emit(EV_KEY, BTN_STYLUS, 0);
-                let _ = dev.syn();
-            }
-        }
-        self.pen_button = false;
+        self.release_pen();
 
         if self.mouse_buttons != 0 {
             if let Some(ref mut dev) = self.mouse {
@@ -1335,7 +1389,7 @@ impl InputServer {
                 rel_rest: (0.0, 0.0),
                 last_pen_pos: (0, 0),
                 active_slots: 0,
-                pen_proximity: false,
+                pen_state: PenState::Out,
                 pen_button: false,
                 pointer_area: None,
             }
@@ -1353,7 +1407,7 @@ impl InputServer {
             rel_rest: (0.0, 0.0),
             last_pen_pos: (0, 0),
             active_slots: 0,
-            pen_proximity: false,
+            pen_state: PenState::Out,
             pen_button: false,
             pointer_area: None,
         });
@@ -1555,7 +1609,19 @@ async fn handle_connection(
         .await?;
 
     loop {
+        let deadline = uinput.lock().ok().and_then(|d| d.pen_state.deadline(false));
         let msg = tokio::select! {
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(mut guard) = uinput.lock() {
+                    guard.expire_pen(Instant::now(), false);
+                }
+                continue;
+            }
             incoming = ws_receiver.next() => match incoming {
                 Some(m) => m,
                 None => break,
@@ -1705,6 +1771,9 @@ fn handle_event(
             let abs_pressure = (pressure * 4096.0) as i32;
 
             if let Ok(mut guard) = uinput.lock() {
+                if action == 0 {
+                    guard.expire_pen(Instant::now(), true);
+                }
                 let ok = if let Some(ref mut dev) = guard.touch {
                     match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
                         Ok(_) => true,
@@ -1748,6 +1817,12 @@ fn handle_event(
             let tilt_y_deg = (tilt_y.round() as i32).clamp(-90, 90);
 
             if let Ok(mut guard) = uinput.lock() {
+                if action == 4 {
+                    if matches!(guard.pen_state, PenState::Hover(_) | PenState::Contact) {
+                        guard.pen_state = PenState::Exiting(Instant::now());
+                    }
+                    return;
+                }
                 let ok = if let Some(ref mut dev) = guard.pen {
                     match dev.inject_pen(abs_x, abs_y, abs_pressure, tilt_x_deg, tilt_y_deg, action, eraser) {
                         Ok(_) => true,
@@ -1766,33 +1841,15 @@ fn handle_event(
                     if matches!(action, 0..=3) {
                         guard.last_pen_pos = (abs_x, abs_y);
                     }
-                    // Leaving proximity hides the tablet cursor, so hand the
-                    // position to the plain pointer and let an ordinary cursor
-                    // stay where the pen last was.
-                    if action == 4 {
-                        let (px, py) = guard.last_pen_pos;
-                        let (px, py) = match guard.pointer_area {
-                            Some((ox, oy, ow, oh)) => {
-                                let u = px as f64 / COORD_MAX as f64;
-                                let v = py as f64 / COORD_MAX as f64;
-                                (
-                                    ((ox + u * ow) * COORD_MAX as f64) as i32,
-                                    ((oy + v * oh) * COORD_MAX as f64) as i32,
-                                )
-                            }
-                            None => (px, py),
-                        };
-                        if let Some(ref mut dev) = guard.pointer {
-                            let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
-                            let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
-                            let _ = dev.syn();
-                        }
-                    }
                     match action {
-                        0 | 3 => guard.pen_proximity = true,
-                        4 => guard.pen_proximity = false,
-                        5 => guard.pen_button = true,
-                        6 => guard.pen_button = false,
+                        0 | 2 => guard.pen_state = PenState::Contact,
+                        1 | 3 => guard.pen_state = PenState::Hover(Instant::now()),
+                        5 | 6 => {
+                            guard.pen_button = action == 5;
+                            if matches!(guard.pen_state, PenState::Hover(_)) {
+                                guard.pen_state = PenState::Hover(Instant::now());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1985,7 +2042,7 @@ mod tests {
             last_pen_pos: (0, 0),
             pointer_area: None,
             active_slots: 0,
-            pen_proximity: false,
+            pen_state: PenState::Out,
             pen_button: false,
         }))
     }
@@ -2114,61 +2171,77 @@ mod tests {
         assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
     }
 
+    fn send_pen(devices: &Arc<std::sync::Mutex<InjectDevices>>, action: u8) {
+        let (mode_tx, _) = watch::channel(false);
+        handle_event(
+            InputEvent::Pen {
+                x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, eraser: false, action,
+            },
+            devices, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+        );
+    }
+
+    #[test]
+    fn hover_exit_before_down_does_not_interrupt_a_tap() {
+        let (dev, path) = device_over_file("penhoverdown");
+        let devices = devices_with_pen(dev);
+        send_pen(&devices, 3);
+        send_pen(&devices, 4);
+        let deadline = devices.lock().unwrap().pen_state.deadline(false).unwrap();
+        send_pen(&devices, 0);
+        // Neither the cancelled exit nor inactivity may end a long press.
+        devices.lock().unwrap().expire_pen(deadline + PEN_HOVER_TIMEOUT, true);
+        send_pen(&devices, 1);
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 4);
+        assert!(f[2].contains(&(EV_KEY, BTN_TOUCH, 1)));
+        assert!(f[3].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(!f.iter().flatten().any(|e| *e == (EV_KEY, BTN_TOOL_PEN, 0)));
+    }
+
+    #[test]
+    fn stale_hover_expires_even_without_exit() {
+        let (dev, path) = device_over_file("penstale");
+        let devices = devices_with_pen(dev);
+        send_pen(&devices, 3);
+        let mut d = devices.lock().unwrap();
+        let PenState::Hover(at) = d.pen_state else { panic!("expected hover") };
+        d.expire_pen(at + PEN_EXIT_GRACE, false);
+        assert_eq!(frames(&path).len(), 1);
+        d.expire_pen(at + PEN_HOVER_TIMEOUT, false);
+        assert!(frames(&path)[1].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn finger_down_releases_idle_hover_after_grace() {
+        let (dev, path) = device_over_file("penfinger");
+        let devices = devices_with_pen(dev);
+        send_pen(&devices, 3);
+        let (mode_tx, _) = watch::channel(false);
+        devices.lock().unwrap().pen_state = PenState::Hover(Instant::now() - PEN_EXIT_GRACE);
+        handle_event(
+            InputEvent::Touch { x: 0.2, y: 0.3, pressure: 0.5, action: 0, slot: 0 },
+            &devices, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+        );
+        assert!(frames(&path)[1].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn pen_hover_exit_leaves_proximity() {
         let (dev, path) = device_over_file("penhoverexit");
         let uinput = devices_with_pen(dev);
-        let (mode_tx, _) = watch::channel(false);
-        let latency = crate::latency::LatencyTracker::new();
-
-        handle_event(
-            InputEvent::Pen {
-                x: 0.5,
-                y: 0.5,
-                pressure: 0.5,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                eraser: false,
-                action: 0,
-            },
-            &uinput,
-            &None,
-            &mode_tx,
-            &latency,
-        );
-        handle_event(
-            InputEvent::Pen {
-                x: 0.5,
-                y: 0.5,
-                pressure: 0.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                eraser: false,
-                action: 1,
-            },
-            &uinput,
-            &None,
-            &mode_tx,
-            &latency,
-        );
-        assert!(uinput.lock().unwrap().pen_proximity, "lift must keep pen_proximity active");
-
-        handle_event(
-            InputEvent::Pen {
-                x: 0.0,
-                y: 0.0,
-                pressure: 0.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                eraser: false,
-                action: 4,
-            },
-            &uinput,
-            &None,
-            &mode_tx,
-            &latency,
-        );
-        assert!(!uinput.lock().unwrap().pen_proximity, "hover exit clears pen_proximity");
+        send_pen(&uinput, 0);
+        send_pen(&uinput, 1);
+        send_pen(&uinput, 4);
+        let mut d = uinput.lock().unwrap();
+        let PenState::Exiting(at) = d.pen_state else { panic!("expected pending exit") };
+        d.expire_pen(at + PEN_EXIT_GRACE - Duration::from_millis(1), false);
+        assert_eq!(frames(&path).len(), 3);
+        d.expire_pen(at + PEN_EXIT_GRACE, false);
+        assert!(d.pen_state == PenState::Out);
 
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
@@ -2179,10 +2252,12 @@ mod tests {
         assert!(f[3].contains(&(EV_ABS, ABS_PRESSURE, 0)));
     }
 
-    #[tokio::test]
-    async fn pen_leaves_proximity_on_disconnect() {
-        let (dev, path) = device_over_file("pendisconnect");
-        let uinput = devices_with_pen(dev);
+    async fn pen_connection(
+        uinput: &Arc<std::sync::Mutex<InjectDevices>>,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (mode_tx, _) = watch::channel(false);
         let latency = crate::latency::LatencyTracker::new();
         let relaunch = Arc::new(tokio::sync::Notify::new());
@@ -2209,22 +2284,42 @@ mod tests {
             .await
             .unwrap();
         let _ = ws.next().await; // greeting
-        ws.send(Message::Text(
-            r#"{"type":"pen","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0,"eraser":false,"action":0}"#
-                .into(),
-        ))
-        .await
-        .unwrap();
-        ws.send(Message::Text(
-            r#"{"type":"pen","x":0.5,"y":0.5,"pressure":0.0,"tilt_x":0,"tilt_y":0,"eraser":false,"action":1}"#
-                .into(),
-        ))
-        .await
-        .unwrap();
+        for action in [0, 1, 4] {
+            let msg = serde_json::json!({
+                "type": "pen", "x": 0.5, "y": 0.5, "pressure": 0.5,
+                "tilt_x": 0, "tilt_y": 0, "action": action,
+            });
+            ws.send(Message::Text(msg.to_string())).await.unwrap();
+        }
+        (ws, server)
+    }
+
+    #[tokio::test]
+    async fn pending_exit_fires_on_an_idle_connection() {
+        let (dev, path) = device_over_file("penidle");
+        let uinput = devices_with_pen(dev);
+        let (mut ws, server) = pen_connection(&uinput).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while frames(&path).len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(frames(&path)[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        ws.close(None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(frames(&path).len(), 4);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn pen_leaves_proximity_on_disconnect() {
+        let (dev, path) = device_over_file("pendisconnect");
+        let uinput = devices_with_pen(dev);
+        let (mut ws, server) = pen_connection(&uinput).await;
         ws.close(None).await.unwrap();
         server.await.unwrap();
 
-        assert!(!uinput.lock().unwrap().pen_proximity, "disconnect clears pen_proximity");
+        assert!(uinput.lock().unwrap().pen_state == PenState::Out, "disconnect clears proximity");
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(f.len(), 4, "down is two frames, lift one, disconnect release one");
@@ -2246,45 +2341,18 @@ mod tests {
         let (mode_tx, _mode_rx) = watch::channel(false);
         let latency = crate::latency::LatencyTracker::new();
 
-        handle_event(
-            InputEvent::Pen {
-                x: 0.5,
-                y: 0.5,
-                pressure: 0.5,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                eraser: false,
-                action: 0,
-            },
-            &uinput,
-            &None,
-            &mode_tx,
-            &latency,
-        );
-        handle_event(
-            InputEvent::Pen {
-                x: 0.5,
-                y: 0.5,
-                pressure: 0.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                eraser: false,
-                action: 1,
-            },
-            &uinput,
-            &None,
-            &mode_tx,
-            &latency,
-        );
-        assert!(uinput.lock().unwrap().pen_proximity);
+        send_pen(&uinput, 0);
+        send_pen(&uinput, 1);
+        assert!(uinput.lock().unwrap().pen_state != PenState::Out);
 
         // Re-sending the current mode is a no-op and keeps proximity.
         handle_event(InputEvent::Mode { pen_only: false }, &uinput, &None, &mode_tx, &latency);
-        assert!(uinput.lock().unwrap().pen_proximity);
+        assert!(uinput.lock().unwrap().pen_state != PenState::Out);
 
         // Switching to a different mode emits tool-out and clears proximity.
+        send_pen(&uinput, 4);
         handle_event(InputEvent::Mode { pen_only: true }, &uinput, &None, &mode_tx, &latency);
-        assert!(!uinput.lock().unwrap().pen_proximity);
+        assert!(uinput.lock().unwrap().pen_state == PenState::Out);
         assert!(*mode_tx.borrow());
 
         let f = frames(&path);
