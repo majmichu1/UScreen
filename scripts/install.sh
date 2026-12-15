@@ -138,6 +138,11 @@ build_if_needed() {
     if [ ! -f "$PROJECT_DIR/target/release/uscreen" ]; then
         info "Building from source (needs rust + gcc)..."
         make -C "$PROJECT_DIR" build
+    elif [ ! -x "$PROJECT_DIR/host/hypr/hypr_helper" ] && \
+         command -v make >/dev/null && command -v gcc >/dev/null && \
+         command -v wayland-scanner >/dev/null && pkg-config --exists wayland-client 2>/dev/null; then
+        # A previous cargo build or EVDI-only build may lack this helper.
+        make -C "$PROJECT_DIR" build-hypr-helper
     fi
 }
 

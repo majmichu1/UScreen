@@ -13,6 +13,9 @@ Requires:       ffmpeg android-tools
 # Requires: the package must still install on Fedora, where evdi is built from
 # source.
 Recommends:     evdi
+# Only the optional Hyprland helper links to Wayland.
+%global __requires_exclude_from ^%{_libdir}/uscreen/hypr_helper$
+Suggests:       libwayland-client.so.0()(64bit)
 
 %description
 Turns an Android tablet into a low-latency second monitor for a KDE Wayland
@@ -26,6 +29,7 @@ plain graphics tablet for the host's own screen.
 install -Dm755 bin/uscreen          %{buildroot}%{_bindir}/uscreen
 install -Dm755 bin/uscreen-gui      %{buildroot}%{_bindir}/uscreen-gui
 install -Dm755 bin/evdi_helper      %{buildroot}%{_libdir}/uscreen/evdi_helper
+install -Dm755 bin/hypr_helper      %{buildroot}%{_libdir}/uscreen/hypr_helper
 install -Dm755 bin/libevdi.so.1.15.0 %{buildroot}%{_libdir}/uscreen/libevdi.so.1.15.0
 ln -sf libevdi.so.1.15.0            %{buildroot}%{_libdir}/uscreen/libevdi.so.1
 install -Dm644 scripts/uscreen.desktop %{buildroot}%{_datadir}/applications/uscreen.desktop
@@ -57,6 +61,7 @@ udevadm trigger --name-match=uinput 2>/dev/null || true
 %{_bindir}/uscreen
 %{_bindir}/uscreen-gui
 %{_libdir}/uscreen/evdi_helper
+%{_libdir}/uscreen/hypr_helper
 %{_libdir}/uscreen/libevdi.so.1
 %{_libdir}/uscreen/libevdi.so.1.15.0
 %{_datadir}/applications/uscreen.desktop
