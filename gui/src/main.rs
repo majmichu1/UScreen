@@ -296,6 +296,36 @@ fn stop_daemon() -> Result<(), String> {
     Ok(())
 }
 
+/// The daemon runs as the systemd user service right now.
+fn service_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "uscreen.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Restart the daemon so it reads the new settings. Under the systemd user
+/// service systemd does it: stopping the service's daemon from here and
+/// starting one of our own left it unmanaged, and when this window had been
+/// opened from the tray, systemd cleaned up the stopped service by killing
+/// everything still in it — this window and the daemon it had just started.
+fn restart_daemon() -> Result<(), String> {
+    if service_active() {
+        let out = Command::new("systemctl")
+            .args(["--user", "restart", "uscreen.service"])
+            .output()
+            .map_err(|e| format!("systemctl failed: {}", e))?;
+        return if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        };
+    }
+    let _ = stop_daemon();
+    std::thread::sleep(Duration::from_millis(500));
+    start_daemon()
+}
+
 fn check_encoder(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Result<(), String> {
     let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
     let mut args = vec!["check-encoder", "--vaapi-device", vaapi_device];
@@ -467,9 +497,7 @@ impl App {
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
-                    let _ = stop_daemon();
-                    std::thread::sleep(Duration::from_millis(500));
-                    match start_daemon() {
+                    match restart_daemon() {
                         Ok(_) => self.message = "Settings saved — daemon restarted".into(),
                         Err(e) => self.message = e,
                     }
@@ -1164,6 +1192,53 @@ mod tests {
         assert_eq!(std::fs::read(config_path()).unwrap(), original);
         assert_eq!(app.saved_cfg.encoder, "libx264");
         assert!(!PathBuf::from(home()).join("daemon-actions").exists());
+    }
+
+    /// A fake `systemctl` on the isolated PATH: `is-active` answers
+    /// `active_code`, every call is written down.
+    fn fake_systemctl(active_code: i32) {
+        let path = PathBuf::from(std::env::var("PATH").unwrap()).join("systemctl");
+        std::fs::write(&path, format!(
+            "#!/bin/sh\necho \"$*\" >> \"$HOME/systemctl-calls\"\nif [ \"$2\" = is-active ]; then exit {active_code}; fi\nexit 0\n"
+        )).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn written(file: &str) -> String {
+        std::fs::read_to_string(PathBuf::from(home()).join(file)).unwrap_or_default()
+    }
+
+    #[test]
+    fn restart_goes_through_systemd_when_the_service_runs() {
+        if !isolated("restart_goes_through_systemd_when_the_service_runs",
+            "#!/bin/sh\necho \"$1\" >> \"$HOME/daemon-actions\"\nexit 0\n") { return; }
+        fake_systemctl(0);
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        wait_for_check(&mut app);
+        assert!(written("systemctl-calls").contains("--user restart uscreen.service"));
+        // Neither stopped nor started by hand: that is what left the window
+        // and the new daemon to be killed with the service.
+        let actions = written("daemon-actions");
+        assert!(!actions.lines().any(|a| a == "stop" || a == "start"), "{actions}");
+    }
+
+    #[test]
+    fn restart_by_hand_without_the_service() {
+        if !isolated("restart_by_hand_without_the_service",
+            "#!/bin/sh\necho \"$1\" >> \"$HOME/daemon-actions\"\nexit 0\n") { return; }
+        fake_systemctl(3);
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        wait_for_check(&mut app);
+        assert!(!written("systemctl-calls").contains("restart"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !written("daemon-actions").lines().any(|a| a == "start") {
+            assert!(std::time::Instant::now() < deadline, "the daemon was not started again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(written("daemon-actions").lines().any(|a| a == "stop"));
     }
 
     #[test]
