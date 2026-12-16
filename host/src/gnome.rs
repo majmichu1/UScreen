@@ -193,9 +193,197 @@ pub async fn map_devices(
     target.map(|m| m[0].clone())
 }
 
+/// A logical monitor as `GetCurrentState` lists it, each of its monitors
+/// with the id of the mode it runs at.
+#[derive(Debug, Clone, PartialEq)]
+struct Logical {
+    x: i64,
+    y: i64,
+    scale: f64,
+    transform: u32,
+    primary: bool,
+    monitors: Vec<(String, String)>,
+}
+
+/// The EDID serial `edid.rs` writes (`instance + 1`), as mutter prints it:
+/// `0x00000001`, or plain decimal.
+fn edid_serial(text: &str) -> Option<u32> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// The config serial, every logical monitor, and the connector of tablet
+/// `instance`'s output if mutter lists it.
+fn parse_layout(json: &str, instance: u32) -> Option<(u64, Vec<Logical>, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let data = v.get("data")?;
+    let serial = data.get(0)?.as_u64()?;
+    let mut modes = std::collections::HashMap::new();
+    let mut ours = None;
+    for m in data.get(1)?.as_array()? {
+        let ids = m.get(0)?.as_array()?;
+        let id = |i: usize| ids.get(i).and_then(|s| s.as_str()).unwrap_or("");
+        let connector = id(0).to_string();
+        if id(1) == "USC" && id(2) == "UScreen" && edid_serial(id(3)) == Some(instance + 1) {
+            ours = Some(connector.clone());
+        }
+        let current = m.get(1)?.as_array()?.iter().find(|mode| {
+            mode.get(6)
+                .and_then(|p| p.get("is-current"))
+                .and_then(|c| c.get("data"))
+                .and_then(|d| d.as_bool())
+                == Some(true)
+        });
+        if let Some(mode_id) = current.and_then(|mode| mode.get(0)).and_then(|i| i.as_str()) {
+            modes.insert(connector, mode_id.to_string());
+        }
+    }
+    let mut logical = Vec::new();
+    for lm in data.get(2)?.as_array()? {
+        let mut monitors = Vec::new();
+        for m in lm.get(5)?.as_array()? {
+            let connector = m.get(0)?.as_str()?.to_string();
+            let mode = modes.get(&connector)?.clone();
+            monitors.push((connector, mode));
+        }
+        logical.push(Logical {
+            x: lm.get(0)?.as_i64()?,
+            y: lm.get(1)?.as_i64()?,
+            scale: lm.get(2)?.as_f64()?,
+            transform: u32::try_from(lm.get(3)?.as_u64()?).ok()?,
+            primary: lm.get(4)?.as_bool()?,
+            monitors,
+        });
+    }
+    Some((serial, logical, ours))
+}
+
+/// `busctl` arguments for `ApplyMonitorsConfig` that give mutter the current
+/// layout back with only `connector`'s logical monitor turned. Method 1 is
+/// "temporary": nothing is written to monitors.xml, so the user's saved
+/// layout is untouched and GNOME falls back to it when the output goes.
+fn apply_args(serial: u64, logical: &[Logical], connector: &str, transform: u32) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--user", "call",
+        "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig", "ApplyMonitorsConfig",
+        "uua(iiduba(ssa{sv}))a{sv}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(serial.to_string());
+    args.push("1".into());
+    args.push(logical.len().to_string());
+    for lm in logical {
+        let turned = lm.monitors.iter().any(|(c, _)| c == connector);
+        args.push(lm.x.to_string());
+        args.push(lm.y.to_string());
+        args.push(lm.scale.to_string());
+        args.push(if turned { transform } else { lm.transform }.to_string());
+        args.push(lm.primary.to_string());
+        args.push(lm.monitors.len().to_string());
+        for (c, mode) in &lm.monitors {
+            args.push(c.clone());
+            args.push(mode.clone());
+            args.push("0".into());
+        }
+    }
+    args.push("0".into());
+    args
+}
+
+/// Turn tablet `instance`'s output to `transform` (0 normal, 1 90°, 2 180°,
+/// 3 270°, counter-clockwise as mutter counts), leaving every other monitor
+/// where it is. `Some` once the output is at that transform.
+pub async fn turn_output(instance: u32, transform: u32) -> Option<()> {
+    let json = output_of(
+        "busctl",
+        &[
+            "--user", "--json=short", "call",
+            "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig", "GetCurrentState",
+        ],
+    )
+    .await?;
+    let (serial, logical, ours) = parse_layout(&json, instance)?;
+    let connector = ours?;
+    let current = logical
+        .iter()
+        .find(|lm| lm.monitors.iter().any(|(c, _)| *c == connector))?
+        .transform;
+    if current == transform {
+        return Some(());
+    }
+    let args = apply_args(serial, &logical, &connector, transform);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = tokio::process::Command::new("busctl").args(&args).output().await.ok()?;
+    if out.status.success() {
+        info!("Turned the tablet's screen ({}) to {}°", connector, transform * 90);
+        Some(())
+    } else {
+        warn!(
+            "GNOME did not turn the tablet's screen: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed from a real GNOME 50 session: a primary monitor and the
+    /// tablet's output, the laptop panel off.
+    const LAYOUT: &str = r#"{"type":"ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv}",
+        "data":[4,
+          [[["DP-5","DEL","DELL S3422DW","XXXXXXX"],
+            [["3440x1440@99.982",3440,1440,99.98160552978516,1.0,[1.0,1.25],{"is-current":{"type":"b","data":true},"is-preferred":{"type":"b","data":true}}],
+             ["2560x1440@59.951",2560,1440,59.95,1.0,[1.0],{}]],{}],
+           [["eDP-1","BOE","0x09d5","0x00000000"],
+            [["3072x1920@60.001",3072,1920,60.0,2.0,[1.0,2.0],{"is-preferred":{"type":"b","data":true}}]],{}],
+           [["DVI-I-1","USC","UScreen","0x00000001"],
+            [["2560x1600@89.999",2560,1600,89.99945831298828,1.6666666269302368,[1.0,1.6666666269302368],{"is-current":{"type":"b","data":true}}]],{}]],
+          [[3440,0,1.6666666269302368,1,false,[["DVI-I-1","USC","UScreen","0x00000001"]],{}],
+           [0,0,1.0,0,true,[["DP-5","DEL","DELL S3422DW","XXXXXXX"]],{}]],
+          {"layout-mode":{"type":"u","data":1}}]}"#;
+
+    #[test]
+    fn reads_the_layout_and_finds_the_tablets_output() {
+        let (serial, logical, ours) = parse_layout(LAYOUT, 0).unwrap();
+        assert_eq!(serial, 4);
+        assert_eq!(ours.as_deref(), Some("DVI-I-1"));
+        assert_eq!(logical.len(), 2);
+        assert_eq!(logical[0].transform, 1);
+        assert_eq!(logical[0].monitors, [("DVI-I-1".to_string(), "2560x1600@89.999".to_string())]);
+        assert!(logical[1].primary);
+        assert_eq!(logical[1].monitors[0].1, "3440x1440@99.982");
+    }
+
+    #[test]
+    fn another_instance_is_not_this_tablet() {
+        assert_eq!(parse_layout(LAYOUT, 1).unwrap().2, None);
+        assert_eq!(edid_serial("0x00000002"), Some(2));
+        assert_eq!(edid_serial("2"), Some(2));
+    }
+
+    #[test]
+    fn only_the_tablets_output_is_turned() {
+        let (serial, logical, _) = parse_layout(LAYOUT, 0).unwrap();
+        let args = apply_args(serial, &logical, "DVI-I-1", 0);
+        assert_eq!(
+            &args[6..],
+            [
+                "uua(iiduba(ssa{sv}))a{sv}", "4", "1", "2",
+                "3440", "0", "1.6666666269302368", "0", "false", "1", "DVI-I-1", "2560x1600@89.999", "0",
+                "0", "0", "1", "0", "true", "1", "DP-5", "3440x1440@99.982", "0",
+                "0",
+            ]
+        );
+    }
 
     #[test]
     fn reads_the_edid_triple_from_getcurrentstate_json() {

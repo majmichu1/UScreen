@@ -161,6 +161,15 @@ pub struct FileConfig {
     /// off (#18). `false` creates no such device: the pen and touch drive
     /// the tablet's screen, the mouse stays wherever it was.
     pub pointer_handoff: bool,
+    /// Turn the tablet's screen as the tablet turns: held in portrait, the
+    /// desktop stands up instead of lying on its side. Follows the tablet's
+    /// own auto-rotate setting (locked rotation stays put). GNOME on Wayland
+    /// only for now; elsewhere it does nothing.
+    pub follow_rotation: bool,
+    /// The tablet's cameras as webcams of this computer, listed in every
+    /// app like a monitor's built-in webcam and turned on only while an app
+    /// uses them. Needs scrcpy and v4l2loopback; off by default.
+    pub webcam: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,
     pub video_port: u16,
@@ -190,6 +199,8 @@ impl Default for FileConfig {
             vaapi_device: String::new(),
             tablets: std::collections::HashMap::new(),
             pointer_handoff: true,
+            follow_rotation: true,
+            webcam: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,

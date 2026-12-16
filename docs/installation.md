@@ -68,6 +68,10 @@ something is.
 - `/etc/modprobe.d/uscreen-evdi.conf` with `options evdi initial_device_count=2`
 - `/etc/modules-load.d/uscreen.conf` loading `evdi` and `uinput`
 - a udev rule opening `/dev/uinput` to the logged-in user
+- for the optional webcam: `v4l2loopback` in that same modules-load file,
+  `/etc/modprobe.d/uscreen-v4l2loopback.conf` with `options v4l2loopback
+  devices=0` (no stray webcam of its own), and a udev rule opening
+  `/dev/v4l2loopback` to the logged-in user
 - a systemd *user* unit (never a system service, never root)
 
 See [SECURITY.md](../SECURITY.md) for the reasoning and for a complete
@@ -84,6 +88,10 @@ Checked on each of them, not from memory:
 | Fedora | RPM Fusion, `--allowerasing` to replace `ffmpeg-free` | `android-tools` | not packaged — build from source |
 | openSUSE | `ffmpeg` | `android-tools` | `evdi` |
 | Bazzite / Nobara | in the image | `android-tools` | in the image |
+
+For the optional webcam (`webcam = true`), `scrcpy`, `v4l2loopback-dkms` and
+`v4l2loopback-utils` (`v4l2loopback-ctl`); the Debian, Fedora and Arch
+packages recommend them.
 
 The helper ships with its own copy of libevdi (LGPL-2.1, unmodified, found
 through an `$ORIGIN` rpath), so no distribution needs a libevdi package.

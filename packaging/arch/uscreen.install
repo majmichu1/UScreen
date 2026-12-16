@@ -9,6 +9,7 @@ post_install() {
     modprobe evdi 2>/dev/null || true
   fi
   modprobe uinput 2>/dev/null || true
+  modprobe v4l2loopback 2>/dev/null || true
   # pacman's hicolor hook refreshes the icon cache; the mtime bump is what
   # KDE's own cache keys on.
   touch /usr/share/icons/hicolor 2>/dev/null || true
