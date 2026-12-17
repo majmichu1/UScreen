@@ -284,7 +284,7 @@
       <!-- cable: the one moving thing on the page -->
       <path d="M288 215 C 320 215, 300 258, 332 258 L 420 258 C 448 258, 430 224, 425 224" fill="none" stroke="#2e2c27" stroke-width="3"/>
       <path class="flow" d="M288 215 C 320 215, 300 258, 332 258 L 420 258 C 448 258, 430 224, 425 224" fill="none" stroke="#f0a742" stroke-width="1.5"/>
-      <text x="336" y="278" font-family="IBM Plex Mono, monospace" font-size="11" fill="#f0a742">USB · adb reverse · 5–7 ms</text>
+      <text x="336" y="278" font-family="IBM Plex Mono, monospace" font-size="11" fill="#f0a742">USB · adb reverse</text>
 
       <!-- tablet, drawn as an extension: same wallpaper tone, a window dragged across, a pen stroke -->
       <rect x="322" y="86" width="206" height="146" rx="8" fill="#1c1b18" stroke="#4a4740"/>
@@ -302,9 +302,9 @@
       </g>
       <!-- readout -->
       <g font-family="IBM Plex Mono, monospace" font-size="11" fill="#a8a399">
-        <text x="34" y="300">encode→display</text>
+        <text x="34" y="300">encode→acknowledgement</text>
         <text x="34" y="318" fill="#ece8df" font-size="14">p50 <tspan fill="#f0a742">19.3 ms</tspan>   p95 <tspan fill="#f0a742">22.9 ms</tspan></text>
-        <text x="330" y="300">tablet decode+render</text>
+        <text x="330" y="300">tablet arrival→callback</text>
         <text x="330" y="318" fill="#ece8df" font-size="14">≈ <tspan fill="#f0a742">15 ms</tspan> of that</text>
       </g>
     </svg>
@@ -362,7 +362,7 @@
 <section id="numbers">
   <div class="sec-head">
     <h2>Numbers, with the method</h2>
-    <p>Every frame carries a sequence number; the tablet echoes it when the frame reaches the screen; the daemon logs the round trip on its own clock. Published, reproducible, and honest about Wi-Fi.</p>
+    <p>The daemon measures from encoder output until the tablet’s render acknowledgement returns. The historical log below calls this “encode→display”. It includes callback delivery and the return trip.</p>
   </div>
   <div class="table-wrap" tabindex="0" aria-label="Measured latency by transport and codec; scrolls sideways on narrow screens" data-hint="Swipe for notes →">
   <table>
@@ -379,7 +379,7 @@
     <b>uscreen::latency</b> Latency encode→display: p50 <b>19.3ms</b>  p95 <b>22.9ms</b>  max 28.7ms  (25 samples, 1 in flight, 0 aged out)<br>
     <b>uscreen::latency</b>   of which tablet decode+render p50 <b>13.1ms</b>  p95 16.9ms  → wire ~6.2ms
   </div>
-  <p style="margin-top:20px;color:var(--text-2);max-width:var(--measure)">Reference hardware: Bazzite (KDE Plasma 6, Wayland), NVIDIA RTX 5060 Laptop, Galaxy Tab S9 Ultra at 2960×1848. Full method, CPU figures and limitations in <a href="https://github.com/majmichu1/UScreen/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>.</p>
+  <p style="margin-top:20px;color:var(--text-2);max-width:var(--measure)">The old “wire” estimate includes the return trip. Reference hardware: Bazzite (KDE Plasma 6, Wayland), NVIDIA RTX 5060 Laptop, Galaxy Tab S9 Ultra at 2960×1848. Full method, CPU figures and limitations in <a href="https://github.com/majmichu1/UScreen/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>.</p>
 </section>
 
 <section id="compare">

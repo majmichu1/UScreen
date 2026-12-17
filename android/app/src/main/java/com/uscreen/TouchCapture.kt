@@ -599,10 +599,15 @@ class TouchCapture {
         }
     }
 
+    fun sendMarkPause(id: Long): Boolean {
+        if (!isConnected) return false
+        return webSocket?.send(JSONObject().put("type", "mark_pause").put("id", id).toString()) == true
+    }
+
     /**
      * Tell the host that frame [seq] is on screen. The host started the clock
-     * when it emitted that frame, so the round trip it computes is the real
-     * end-to-end latency without either side needing a shared time base.
+     * when it emitted that frame, so the round trip it computes is the time
+     * to receive this acknowledgement without either side needing a shared time base.
      */
     fun sendRendered(seq: Int, decodeUs: Int) {
         if (!isConnected) return
@@ -612,8 +617,7 @@ class TouchCapture {
             // signed, so it wraps negative after ~2^31 frames (~1 year at
             // 60 fps, but free to get right).
             put("seq", seq.toLong() and 0xFFFFFFFFL)
-            // How much of the round trip was spent here (arrival → on screen).
-            // The host subtracts it to see what the wire actually costs.
+            // Legacy field: time spent on the tablet through callback delivery.
             if (decodeUs >= 0) put("decode_us", decodeUs)
         }
         webSocket?.send(msg.toString())

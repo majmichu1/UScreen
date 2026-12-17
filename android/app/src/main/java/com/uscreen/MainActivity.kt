@@ -598,12 +598,21 @@ fun UScreenMain(
                     .align(Alignment.TopStart)
                     .padding(12.dp)
             ) {
-                Text(
-                    text = "%.0f fps   %.1f Mbps".format(fps, mbps),
-                    fontSize = 12.sp,
-                    color = Color(0xFFB0B0C0),
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                var pauseReport by remember { mutableStateOf<String?>(null) }
+                Column(modifier = Modifier.widthIn(max = 320.dp).padding(horizontal = 10.dp)) {
+                    Text("%.0f fps   %.1f Mbps".format(fps, mbps), color = Color.White, fontSize = 12.sp)
+                    TextButton(onClick = {
+                        val id = System.currentTimeMillis()
+                        val tablet = videoReceiver?.markPause(id) ?: return@TextButton
+                        val host = if (touchCapture?.sendMarkPause(id) == true) "Host marker queued"
+                                   else "Host marker unavailable"
+                        pauseReport = "Pause $id · $host\n$tablet"
+                    }) { Text("Mark a pause") }
+                    pauseReport?.let { report ->
+                        Text(report, fontSize = 12.sp, color = Color.White)
+                        TextButton(onClick = { pauseReport = null }) { Text("Dismiss") }
+                    }
+                }
             }
         }
 

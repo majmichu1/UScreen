@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Unreleased
+
+- The stats overlay can mark a pause in both the tablet and daemon logs. Tablet frame times now use Android’s reported render timestamp so that a delayed callback can be identified separately.
+
 ## 1.2.20 — 2026-12-13
 
 - New "Avoid display cutout" switch in the app's settings. It keeps the picture out of the notch or camera hole and reports the smaller area to the host, so the virtual monitor is sized to fit. Off by default; with it off nothing changes. This release needs the new app on the tablet ([#75](https://github.com/majmichu1/UScreen/pull/75) by italovisconti, for [#70](https://github.com/majmichu1/UScreen/issues/70)).

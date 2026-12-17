@@ -222,15 +222,15 @@ pub enum InputEvent {
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
     Auth { token: String },
+    #[serde(rename = "mark_pause")]
+    MarkPause { id: u64 },
     /// The tablet has this frame on screen. Closes the latency measurement
     /// loop — the host timed the frame out, so the round trip needs no clock
     /// agreement between the two devices.
     #[serde(rename = "rendered")]
     Rendered {
         seq: u32,
-        /// Microseconds the tablet spent between receiving the frame and
-        /// putting it on screen. Subtracting it from the round trip isolates
-        /// what the transport actually costs.
+        /// Microseconds between receiving the frame and delivery of its render callback.
         #[serde(default)]
         decode_us: i64,
     },
@@ -1842,6 +1842,7 @@ fn handle_event(
                 let _ = tx.send(new);
             }
         }
+        InputEvent::MarkPause { id } => latency.mark_pause(id),
         InputEvent::Rendered { seq, decode_us } => {
             latency.on_rendered(seq, decode_us);
         }
@@ -2058,6 +2059,17 @@ mod tests {
         assert_eq!(f[1], vec![(EV_REL, REL_WHEEL_HI_RES, 90), (EV_REL, REL_WHEEL, 1)]);
         assert_eq!(f[2], vec![(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)]);
         assert_eq!(rest, (0, 60));
+    }
+
+    #[test]
+    fn pause_marker_and_legacy_render_acknowledgements_parse() {
+        let parse = serde_json::from_str::<InputEvent>;
+        assert!(matches!(parse(r#"{"type":"mark_pause","id":123}"#),
+            Ok(InputEvent::MarkPause { id: 123 })));
+        assert!(matches!(parse(r#"{"type":"rendered","seq":42,"decode_us":20000}"#),
+            Ok(InputEvent::Rendered { seq: 42, decode_us: 20000 })));
+        assert!(matches!(parse(r#"{"type":"rendered","seq":42}"#),
+            Ok(InputEvent::Rendered { seq: 42, decode_us: 0 })));
     }
 
     #[test]
