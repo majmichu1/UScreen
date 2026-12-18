@@ -42,6 +42,37 @@ static volatile int g_have_mode = 0;
 static int g_pin_card = -1;
 static int g_dpms_on = 0;
 
+/* --- Cursor -----------------------------------------------------------------
+   With cursor events off, evdi blends the cursor into every grab itself, but
+   when the compositor takes the cursor off this output it marks nothing as
+   changed: no update follows, and the tablet keeps the last frame with the
+   pointer in it. Fixed in evdi after 1.15.1 (558af9ce, "Dirty the last cursor
+   sprite on unassign"), which no release ships yet.
+   With cursor events on, the kernel tells us when the cursor appears, moves
+   and goes, and the helper draws it the way evdi did: sprite top-left at the
+   reported position, straight alpha over the framebuffer copy. The pixels
+   under the sprite are kept aside and put back before the next grab or move,
+   so the copy the kernel updates stays free of the cursor. */
+static uint32_t *g_cursor_img = NULL;      /* owned; handed over by libevdi */
+static int g_cursor_w = 0, g_cursor_h = 0;
+static int g_cursor_pitch = 0;             /* in pixels */
+static int g_cursor_enabled = 0;
+static int g_cursor_x = 0, g_cursor_y = 0;
+/* evdi sends a position only when it changes, and the kernel remembers the
+   last one from before we connected: a new sprite can arrive with no position
+   at all. Drawing it at (0,0) left a frozen copy in the top-left corner, so
+   nothing is drawn until the first move tells us where the cursor is. */
+static int g_cursor_pos_known = 0;
+/* Cursor changes are drawn into the copy at once but published at most once
+   per frame period, and not at all when a grab in that period already carried
+   them. Publishing on every move (up to ~80 a second, each a whole-frame
+   compare and conversion on the event thread) held back the grabs: the
+   pointer ran ahead and the content behind it caught up afterwards. */
+static int g_cursor_dirty = 0;
+static long long g_cursor_publish_ms = 0;
+static uint32_t *g_cursor_under = NULL;    /* framebuffer pixels under the sprite */
+static int g_under_x = 0, g_under_y = 0, g_under_w = 0, g_under_h = 0;
+
 /* Triple buffer for FIFO writes: grabber packs into g_fill, swaps with
    g_latest; writer swaps g_latest into g_write and streams it out.
    Pointer swaps only — no copies between threads, no stalls. */
@@ -646,6 +677,8 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
         g_buffer_registered = 0;
     }
 
+    /* The saved pixels belong to the buffer about to be freed. */
+    g_under_w = 0;
     free(g_framebuffer);
     free(g_reference_frame);
     g_reference_frame = malloc((size_t)g_fb_size);
@@ -725,11 +758,81 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
             g_mode_w, g_mode_h, buf.stride, row_bytes);
 }
 
+/* --- Cursor drawing (see the cursor state above) ----------------------------- */
+
+/* evdi's blend_component: (fb * (255 - a) + cursor * a) / 255. */
+static inline uint32_t cursor_blend(uint32_t fb, uint32_t cur, uint32_t a) {
+    uint32_t v = fb * (255 - a) + cur * a;
+    return (v + ((v + 1) << 8)) >> 16;
+}
+
+static void mark_cursor_rows(int x, int y, int w, int h) {
+    struct evdi_rect r = { x, y, x + w, y + h };
+    pthread_mutex_lock(&g_swap_mutex);
+    mark_damage(&r, 1);
+    pthread_mutex_unlock(&g_swap_mutex);
+}
+
+/* Put back what the sprite covered. */
+static void cursor_restore(void) {
+    if (g_under_w <= 0 || !g_framebuffer || !g_cursor_under)
+        return;
+    for (int r = 0; r < g_under_h; r++)
+        memcpy(g_framebuffer + (size_t)(g_under_y + r) * g_mode_stride + (size_t)g_under_x * 4,
+               g_cursor_under + (size_t)r * g_under_w, (size_t)g_under_w * 4);
+    mark_cursor_rows(g_under_x, g_under_y, g_under_w, g_under_h);
+    g_under_w = 0;
+}
+
+static void cursor_draw(void) {
+    if (!g_cursor_enabled || !g_cursor_pos_known || !g_cursor_img || !g_framebuffer
+            || g_mode_bpp != 4)
+        return;
+    int x0 = g_cursor_x < 0 ? 0 : g_cursor_x;
+    int y0 = g_cursor_y < 0 ? 0 : g_cursor_y;
+    int x1 = g_cursor_x + g_cursor_w;
+    int y1 = g_cursor_y + g_cursor_h;
+    if (x1 > g_mode_w) x1 = g_mode_w;
+    if (y1 > g_mode_h) y1 = g_mode_h;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    int w = x1 - x0, h = y1 - y0;
+    uint32_t *under = realloc(g_cursor_under, (size_t)w * (size_t)h * 4);
+    if (!under)
+        return;
+    g_cursor_under = under;
+    for (int r = 0; r < h; r++) {
+        uint32_t *fb = (uint32_t *)(g_framebuffer + (size_t)(y0 + r) * g_mode_stride) + x0;
+        const uint32_t *cur = g_cursor_img
+            + (size_t)(y0 + r - g_cursor_y) * (size_t)g_cursor_pitch + (size_t)(x0 - g_cursor_x);
+        memcpy(g_cursor_under + (size_t)r * (size_t)w, fb, (size_t)w * 4);
+        for (int c = 0; c < w; c++) {
+            uint32_t a = cur[c] >> 24;
+            if (a == 0)
+                continue;
+            uint32_t p = fb[c];
+            fb[c] = (p & 0xff000000u)
+                  | cursor_blend(p & 0xff, cur[c] & 0xff, a)
+                  | cursor_blend((p >> 8) & 0xff, (cur[c] >> 8) & 0xff, a) << 8
+                  | cursor_blend((p >> 16) & 0xff, (cur[c] >> 16) & 0xff, a) << 16;
+        }
+    }
+    g_under_x = x0;
+    g_under_y = y0;
+    g_under_w = w;
+    g_under_h = h;
+    mark_cursor_rows(x0, y0, w, h);
+}
+
 static void grab_now(void) {
     struct evdi_rect rects[64];
     int num_rects = 64;
     long long t0 = now_us();
+    /* The kernel only rewrites damaged areas; a sprite left in the copy
+       would survive the grab where nothing changed. */
+    cursor_restore();
     evdi_grab_pixels(g_handle, rects, &num_rects);
+    cursor_draw();
     g_grab_sum_us += now_us() - t0;
     g_grab_n++;
     if (num_rects <= 0) g_empty_n++;
@@ -749,6 +852,9 @@ static void grab_now(void) {
             pthread_mutex_unlock(&g_swap_mutex);
         }
         publish_frame();
+        /* The cursor was drawn back in right after the grab. */
+        g_cursor_dirty = 0;
+        g_cursor_publish_ms = now_ms();
     }
 }
 
@@ -782,14 +888,41 @@ static void on_crtc_state(int state, void *user_data) {
     fprintf(stderr, "[evdi-helper] CRTC state: %d\n", state);
 }
 
+/* Sent when the cursor's image changes, and when it appears on or leaves this
+   output (enabled = 0). libevdi allocates the bitmap and hands it over: "Event
+   handler or library user has to free buffer memory". */
 static void on_cursor_set(struct evdi_cursor_set cursor_set, void *user_data) {
     (void)user_data;
-    (void)cursor_set;
+    cursor_restore();
+    free(g_cursor_img);
+    g_cursor_img = NULL;
+    g_cursor_enabled = 0;
+    uint32_t pitch = cursor_set.stride ? cursor_set.stride / 4 : cursor_set.width;
+    if (cursor_set.enabled && cursor_set.buffer && cursor_set.width && cursor_set.height
+            && pitch >= cursor_set.width
+            && (size_t)pitch * cursor_set.height * 4 <= cursor_set.buffer_length) {
+        g_cursor_img = cursor_set.buffer;
+        g_cursor_w = (int)cursor_set.width;
+        g_cursor_h = (int)cursor_set.height;
+        g_cursor_pitch = (int)pitch;
+        g_cursor_enabled = 1;
+    } else {
+        free(cursor_set.buffer);
+    }
+    cursor_draw();
+    g_cursor_dirty = 1;
 }
 
 static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data) {
     (void)user_data;
-    (void)cursor_move;
+    if (g_cursor_pos_known && cursor_move.x == g_cursor_x && cursor_move.y == g_cursor_y)
+        return;
+    cursor_restore();
+    g_cursor_x = cursor_move.x;
+    g_cursor_y = cursor_move.y;
+    g_cursor_pos_known = 1;
+    cursor_draw();
+    g_cursor_dirty = 1;
 }
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
@@ -1023,6 +1156,11 @@ static void run_event_loop(evdi_handle handle) {
             if (timeout_ms < 0) timeout_ms = 0;
             if (timeout_ms > 4) timeout_ms = 4;   /* stay responsive to events */
         }
+        if (g_cursor_dirty && g_have_mode) {
+            int t = (int)(g_cursor_publish_ms + request_period_ms - now_ms());
+            if (t < 0) t = 0;
+            if (t < timeout_ms) timeout_ms = t;
+        }
 
         int ret = poll(fds, 1, timeout_ms);
         if (ret < 0) {
@@ -1053,6 +1191,13 @@ static void run_event_loop(evdi_handle handle) {
             } else {
                 g_update_pending = 1;
             }
+        }
+
+        /* A cursor change no grab has carried yet. */
+        if (g_cursor_dirty && (now - g_cursor_publish_ms) >= request_period_ms) {
+            g_cursor_publish_ms = now;
+            g_cursor_dirty = 0;
+            publish_frame();
         }
 
         /* No watchdog on a pending request. The driver keeps the request
@@ -1282,6 +1427,9 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "[evdi-helper] Connecting with EDID (%ld bytes)...\n", edid_size);
     evdi_connect(handle, edid, (unsigned int)edid_size, 0);
     free(edid);
+    /* After connect: evdi turns cursor events off whenever a client
+       disconnects. See the cursor section above for why we want them. */
+    evdi_enable_cursor_events(handle, true);
 
     printf("EVDI_CONNECTED card%d\n", dev_idx);
     fflush(stdout);
