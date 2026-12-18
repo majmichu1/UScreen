@@ -5,6 +5,8 @@ Full notes for each version are on the
 
 ## Unreleased
 
+- The pen stays in range when the tip lifts, so a quick tap on a panel or dock no longer leaves a drag hanging for about two seconds. Leaving range is reported after a short grace period and when the hover ends ([#79](https://github.com/majmichu1/UScreen/pull/79) by luckycold).
+
 - Reconnecting a known tablet now keeps the configured width and height when automatic resolution is off. Its saved native size is available again when automatic resolution is turned back on ([#89](https://github.com/majmichu1/UScreen/pull/89) by ahmed100553).
 
 - Keep EVDI mode changes responsive when the encoder stops reading. The FIFO writer finishes a partial frame and releases the old buffer without holding up the mode change ([#88](https://github.com/majmichu1/UScreen/pull/88) by ahmed100553).
