@@ -37,6 +37,9 @@
 - `uscreen` — the daemon: adb monitor, per-tablet sessions, tray icon, config.
 - `evdi_helper` — one per tablet slot, owns one EVDI card.
 - `ffmpeg` — one per slot (unless built with the in-process encoder).
+- `scrcpy` — one per webcam while an app reads it (`webcam = true`), pushing
+  that camera into its v4l2loopback device; `ffmpeg` holds a still image
+  there the rest of the time, so the webcam stays listed.
 - `uscreen-gui` — optional settings window, talks to the daemon through the
   config file and the PID file.
 
