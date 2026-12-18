@@ -39,6 +39,15 @@ install the APK from the same release as the Linux side. The daemon retries
 delivering the token with an increasing interval, so after updating the app
 it connects within seconds without re-plugging.
 
+## The tablet is not detected over USB
+
+Some tablets only enable USB debugging in certain USB modes. If `adb devices`
+does not list the tablet, or the daemon never says "Tablet connected", pull
+down the Android notification shade, tap the USB notification and try another
+mode: "File transfer" works on most devices, but on some it has to be
+"MIDI" or "No data transfer" instead. Also check that the debugging
+authorisation prompt on the tablet was accepted.
+
 ## Black screen on the tablet
 
 1. `uscreen status` — is the daemon running?

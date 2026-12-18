@@ -248,7 +248,7 @@ fn run_system_setup() -> Result<(), String> {
     let script = "set -e; \
         echo 'options evdi initial_device_count=2' > /etc/modprobe.d/uscreen-evdi.conf; \
         printf 'evdi\nuinput\n' > /etc/modules-load.d/uscreen.conf; \
-        modprobe evdi || true; modprobe uinput || true; \
+        modprobe uinput || true; modprobe evdi; \
         if [ \"$(cat /sys/devices/evdi/count 2>/dev/null || echo 0)\" = \"0\" ]; then echo 1 > /sys/devices/evdi/add; fi";
     let out = Command::new("pkexec")
         .args(["sh", "-c", script])
@@ -358,6 +358,8 @@ struct App {
     saved_cfg: FileConfig,
     status: Arc<Mutex<Status>>,
     message: String,
+    /// Why the last "Enable virtual display" run failed, shown in the setup box.
+    setup_error: String,
     encoder_check: Option<EncoderCheck>,
     encoder_error: Option<String>,
     /// Newer release, if the check made when the window opened found one.
@@ -434,6 +436,7 @@ impl App {
             cfg,
             status,
             message: String::new(),
+            setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
             update,
@@ -607,9 +610,18 @@ impl eframe::App for App {
                             if ui.button("Enable virtual display (asks for password)").clicked()
                             {
                                 match run_system_setup() {
-                                    Ok(_) => self.message = "System setup complete".into(),
-                                    Err(e) => self.message = e,
+                                    Ok(_) => {
+                                        self.setup_error.clear();
+                                        self.message = "System setup complete".into();
+                                    }
+                                    Err(e) => self.setup_error = e,
                                 }
+                            }
+                            if !self.setup_error.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(220, 90, 90),
+                                    &self.setup_error,
+                                );
                             }
                         }
                     });
@@ -1127,6 +1139,7 @@ mod tests {
             saved_cfg: saved,
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
+            setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
             update: Arc::new(Mutex::new(None)),
@@ -1170,6 +1183,7 @@ mod tests {
             saved_cfg: saved.clone(),
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
+            setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
             update: Arc::new(Mutex::new(None)),

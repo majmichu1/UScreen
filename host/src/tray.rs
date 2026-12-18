@@ -177,7 +177,26 @@ fn open_release_page() {
 
 /// Best effort: a missing GUI binary is worth a log line, not a crash in the
 /// middle of a menu callback.
+/// True when this user already has a settings window open. Each tray click
+/// used to start another one.
+fn settings_window_open() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    dir.flatten().any(|e| {
+        let name = e.file_name();
+        let is_pid = name.to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        is_pid
+            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "uscreen-gui")
+            && e.metadata().ok().map(|m| m.uid()) == me
+    })
+}
+
 fn open_settings() {
+    if settings_window_open() {
+        info!("Settings window is already open");
+        return;
+    }
     // Next to this binary first. Under systemd --user the PATH usually lacks
     // ~/.local/bin, where install.sh puts both binaries, so a bare name would
     // fail for exactly the installs that start the daemon at login.
