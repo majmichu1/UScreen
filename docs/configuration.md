@@ -12,7 +12,7 @@ icon or CLI flags (flags win over the file). Restart the daemon, or press
 |---|---|---|---|
 | `encoder` | `h264_nvenc` | `h264_nvenc`, `hevc_nvenc`, `h264_vaapi`, `hevc_vaapi`, `libx264` | Video encoder. `uscreen doctor` shows which ones work on this machine; `uscreen check-encoder -- NAME` tests one without starting the daemon. |
 | `fps` | `60` | 10–90 | Target frame rate. |
-| `bitrate` | `20000` | 1000–60000 (kbps) | Ceiling for bursts. With constant quality it is `quality`, not this, that sets sharpness. |
+| `bitrate` | `20000` | 1000–60000 (kbps) | Ceiling for bursts. With constant quality it is `quality`, not this, that sets sharpness on a mostly still desktop. Under sustained motion the stream can sit at the ceiling, and a higher one makes every frame larger and slower for the tablet to decode ([measurements](benchmarks.md#bitrate-cap-under-sustained-motion)). |
 | `quality` | `18` | 12–32 | Constant-quality target: lower is sharper and uses more bits. |
 | `width`, `height` | `2960`, `1848` | 640–8192, 480–8192 | Size of the virtual display. Only used when `auto_resolution = false`. |
 | `auto_resolution` | `true` | | Make the virtual display follow the resolution the tablet reports on every connect. Set `false` to keep your own `width` and `height`. |

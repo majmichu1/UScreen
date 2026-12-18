@@ -98,7 +98,9 @@ OPTIONS (override ~/.config/uscreen/config.toml for this run only)
 - CPU: `libx264`, `ultrafast`/`zerolatency`; expect 30 fps at most on a laptop.
 
 `quality` is what governs picture quality; `bitrate` is only a ceiling for
-bursts. On a static desktop the stream sits far below it.
+bursts. On a static desktop the stream sits far below it; under sustained
+motion it can sit at the ceiling, where a high value adds decode latency on
+the tablet (see [benchmarks](benchmarks.md#bitrate-cap-under-sustained-motion)).
 
 ## Optional in-process encoder
 
