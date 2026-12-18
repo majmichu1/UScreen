@@ -48,6 +48,18 @@ mode: "File transfer" works on most devices, but on some it has to be
 "MIDI" or "No data transfer" instead. Also check that the debugging
 authorisation prompt on the tablet was accepted.
 
+## GNOME on a hybrid laptop: the tablet stutters
+
+Reported and measured by a user on one machine (Intel + NVIDIA, Ubuntu 26.04,
+GNOME 50, Wayland, [issue #65](https://github.com/majmichu1/UScreen/issues/65)):
+when GNOME's compositor (mutter) uses the NVIDIA GPU as its primary GPU, the
+daemon log shows `grab avg` in the hundreds of milliseconds and `grabs/s` near
+one or two. With the integrated Intel GPU as the primary, the same setup ran at
+60-90 grabs/s. If you see this, keep the integrated GPU as mutter's primary
+and do not mark the NVIDIA GPU as the preferred primary (the
+`mutter-device-preferred-primary` udev tag). This is a workaround based on one
+report; the cause is not confirmed.
+
 ## Black screen on the tablet
 
 1. `uscreen status` — is the daemon running?
