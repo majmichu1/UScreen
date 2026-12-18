@@ -20,6 +20,7 @@ mod stream;
 mod tray;
 mod update;
 mod vdisplay;
+mod webcam;
 mod x11;
 
 use anyhow::Result;
@@ -498,16 +499,25 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         None
     };
 
-    // How the tablet is held, and its screen turned to match, per its
-    // auto-rotate setting. Follows whichever tablet the adb monitor names.
+    // How the tablet is held, read once for both the screen and the webcams.
+    // Follows whichever tablet the adb monitor names.
     let (orientation_tx, orientation_rx) = watch::channel(None::<rotation::Orientation>);
-    let orientation_handle = file_cfg.follow_rotation.then(|| {
+    let orientation_handle = (file_cfg.follow_rotation || file_cfg.webcam).then(|| {
         let serial_rx = serial_rx.clone();
         let shutdown_rx = shutdown_tx.subscribe();
         tokio::spawn(async move { rotation::watch(serial_rx, shutdown_rx, orientation_tx).await })
     });
+    // Turn the tablet's screen as the tablet turns, per its auto-rotate setting.
     let rotation_handle = file_cfg.follow_rotation.then(|| {
+        let orientation_rx = orientation_rx.clone();
         tokio::spawn(async move { rotation::follow_screen(orientation_rx).await })
+    });
+    // The tablet's cameras as webcams. Stopped through `shutdown_tx` so it
+    // removes its webcams before the daemon exits.
+    let webcam_handle = file_cfg.webcam.then(|| {
+        let serial_rx = serial_rx.clone();
+        let shutdown_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move { webcam::run(serial_rx, orientation_rx, shutdown_rx).await })
     });
 
     let tray_mode_tx = mode_tx.clone();
@@ -601,6 +611,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     save_handle.abort();
     mode_save_handle.abort();
     tray_handle.abort();
+    if let Some(h) = webcam_handle {
+        // It stops its cameras and removes its webcams on the shutdown signal.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), h).await;
+    }
     for h in [orientation_handle, rotation_handle].into_iter().flatten() {
         h.abort();
     }
