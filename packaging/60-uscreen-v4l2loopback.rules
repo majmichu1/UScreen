@@ -1,0 +1,6 @@
+# Let the user at the seat create and remove virtual webcams through
+# v4l2loopback's control node, which the tablet's cameras need (webcam = true). It is created
+# root:video 0660. uaccess hands it to whoever is logged in at the console,
+# like 60-uscreen-uinput.rules does for /dev/uinput; the webcams themselves
+# (video4linux) already get uaccess from systemd.
+KERNEL=="v4l2loopback", SUBSYSTEM=="misc", TAG+="uaccess"
