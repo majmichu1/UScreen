@@ -48,6 +48,8 @@ struct FileConfig {
     pointer_handoff: bool,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
     follow_rotation: bool,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
+    webcam: bool,
     auto_resolution: bool,
     video_port: u16,
     input_port: u16,
@@ -76,6 +78,7 @@ impl Default for FileConfig {
             tablets: toml::value::Table::new(),
             pointer_handoff: true,
             follow_rotation: false,
+            webcam: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,
@@ -1004,6 +1007,15 @@ impl eframe::App for App {
                         .on_hover_text(
                             "Held in portrait, the desktop stands up. Follows the tablet's \
                              auto-rotate setting. GNOME on Wayland only for now.",
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.webcam,
+                            "Use the tablet's cameras as webcams",
+                        )
+                        .on_hover_text(
+                            "Each camera shows up in your apps' webcam list and turns on \
+                             only while an app uses it. Any program on this computer that \
+                             opens one turns the tablet's camera on. Needs scrcpy and v4l2loopback.",
                         );
                         let mut auto = status.autostart;
                         if ui

@@ -686,6 +686,35 @@ fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
+/// The tablet's cameras as webcams need scrcpy, v4l2loopback loaded, and the
+/// right to create devices through its control node.
+fn check_webcam(r: &mut Report, cfg: &FileConfig) {
+    if !cfg.webcam {
+        r.line(Level::Ok, "webcam", "off (webcam = false)");
+        return;
+    }
+    for tool in ["scrcpy", "v4l2loopback-ctl"] {
+        if command_exists(tool) {
+            r.line(Level::Ok, tool, "found");
+        } else {
+            r.line(Level::Fail, tool, "not installed — the tablet's cameras cannot become webcams");
+            r.hint("install scrcpy, v4l2loopback (DKMS) and its utilities with your package manager");
+        }
+    }
+    if !std::path::Path::new("/sys/module/v4l2loopback").exists() {
+        r.line(Level::Fail, "v4l2loopback", "module not loaded");
+        r.hint("sudo modprobe v4l2loopback devices=0 (devices=0: no webcam of its own, UScreen creates them)");
+        return;
+    }
+    let control = std::path::Path::new("/dev/v4l2loopback");
+    if std::fs::OpenOptions::new().read(true).write(true).open(control).is_ok() {
+        r.line(Level::Ok, "v4l2loopback", "loaded, webcams can be created");
+    } else {
+        r.line(Level::Fail, "v4l2loopback", "/dev/v4l2loopback is not writable for you");
+        r.hint("join the `video` group (it owns /dev/v4l2loopback), then log out and back in");
+    }
+}
+
 /// Whether plugging the cable in is actually enough on its own.
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
@@ -965,6 +994,9 @@ pub async fn run() -> Result<()> {
     section("Desktop");
     check_osk(&mut r).await;
     check_rotation(&mut r, &cfg);
+
+    section("Webcam");
+    check_webcam(&mut r, &cfg);
 
     section("Colour");
     check_colour(&mut r).await;
