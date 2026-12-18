@@ -7,6 +7,10 @@ arch=('x86_64')
 url="https://github.com/majmichu1/UScreen"
 license=('MIT')
 depends=('evdi-dkms' 'ffmpeg' 'android-tools')
+# The tablet's cameras as webcams (`webcam = true`), off by default.
+optdepends=('scrcpy: tablet cameras as webcams'
+            'v4l2loopback-dkms: tablet cameras as webcams'
+            'v4l2loopback-utils: tablet cameras as webcams')
 makedepends=('cargo' 'gcc' 'pkgconf' 'libdrm')
 install=uscreen.install
 _evdi=v1.15.0
@@ -39,5 +43,6 @@ package() {
   install -Dm644 packaging/uscreen-evdi.conf "$pkgdir/usr/lib/modprobe.d/uscreen-evdi.conf"
   install -Dm644 packaging/uscreen-modules.conf "$pkgdir/usr/lib/modules-load.d/uscreen.conf"
   install -Dm644 packaging/60-uscreen-uinput.rules "$pkgdir/usr/lib/udev/rules.d/60-uscreen-uinput.rules"
+  install -Dm644 packaging/60-uscreen-v4l2loopback.rules "$pkgdir/usr/lib/udev/rules.d/60-uscreen-v4l2loopback.rules"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE" 2>/dev/null || true
 }
