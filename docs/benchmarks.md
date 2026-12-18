@@ -18,20 +18,26 @@ differ.
 
 ## How latency is measured
 
-The daemon stamps every encoded frame with a sequence number and starts a
-clock. The app hands the sequence number to the decoder as the presentation
-timestamp and, when Android's `onFrameRendered` callback fires for that frame,
-sends it back over the input socket with the time it spent on the tablet
-(arrival → on screen). The daemon then reports, every five seconds:
+The host logs **encode→ack** from encoder output until the Android render
+acknowledgement returns over the input socket. The tablet measures arrival to
+render using the timestamp from Android’s frame-rendered listener. Android
+can deliver callbacks in batches, long after the reported render time. The legacy `decode_us` acknowledgement field still includes that delay,
+so existing hosts continue to receive the same measurement. The new host
+labels it **tablet arrival→callback**. Subtracting the two percentiles cannot
+isolate one-way transport. Capture precedes both intervals.
 
-- **encode→display**: total time from the frame leaving the encoder to being
-  on the tablet's screen, on the host's clock — no clock synchronisation
-  needed;
-- the tablet's **decode+render** share of that, and the remainder as **wire**.
+To investigate a visible pause, enable **Show stats overlay** and tap **Mark a
+pause** soon afterwards. Find the same marker ID in `adb logcat -s UScreenVideo:I`
+and `journalctl --user -u uscreen`. The tablet summarizes arrivals in the last
+eight seconds, sequence gaps, valid render samples and callback delays. A missing
+render sample can be a late or absent callback. The host reports recent encoder
+output and the age of its last frame when it received the marker. Each side
+uses its own monotonic clock and retains up to 1,024 frames. A quiet desktop
+can have long frame gaps without a freeze.
 
-It does not include capture (compositor → encoder), which the helper reports
-separately (`capture→fifo`, typically 8–20 ms at 90 Hz and dominated by
-waiting for the next compositor frame).
+An older daemon logs the marker as an unrecognized input message and continues
+streaming. The tablet still records its summary locally. An older app continues
+sending its existing acknowledgements and offers no marker button.
 
 ## Results
 
@@ -43,8 +49,8 @@ waiting for the next compositor frame).
 | HEVC (NVENC) | 15–18 ms | 20–23 ms | tablet has a dedicated low-latency HEVC decoder |
 | HEVC Main10 (10-bit) | 16–17 ms | 19–22 ms | no measurable cost over 8-bit |
 
-Split of the ~22 ms H.264 figure: tablet decode+render ≈ 15 ms, USB/adb hop
-≈ 5–7 ms, encoder < 1 ms. The tablet's decoder is ~7–8 ms fixed plus ~1.2 ms
+The original H.264 run reported about 15 ms on the tablet. The 5–7 ms
+remainder included the return acknowledgement. The tablet's decoder is ~7–8 ms fixed plus ~1.2 ms
 per megapixel, which is why `stream_scale = 2` (a quarter of the pixels)
 brought p50 from 22 ms to 16 ms at the cost of softer text.
 
@@ -104,10 +110,10 @@ on the roadmap.
 
 - One host, one tablet model. The tablet's decoder dominates the budget, so
   other tablets will land elsewhere; a Snapdragon 8 Gen 2 is a fast one.
-- The wire figure lumps adb, USB and the app's socket read together.
+- The historical tables measured up to acknowledgement receipt on the host.
 - "Windows with p95 < 60 ms" is a coarse stutter indicator, not a standard.
 - No measurement yet of AMD/Intel VAAPI encoders or of libx264.
 
 Reports with other hardware are welcome as
 [compatibility issues](https://github.com/majmichu1/UScreen/issues/new?template=compatibility.yml);
-the daemon's `Latency encode→display` log line is all it takes.
+the daemon's `Latency encode→ack` log line is all it takes.

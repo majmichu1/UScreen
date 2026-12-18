@@ -41,9 +41,6 @@ class VideoReceiver {
         const val ACK_EVERY = 1
         /** Presentation timestamp step per frame, see ptsFor(). */
         const val PTS_STEP_US = 10_000L
-
-        /** Frames of arrival history kept for the decode-time split. */
-        const val ARRIVAL_RING = 64
     }
 
     private var socket: Socket? = null
@@ -113,79 +110,12 @@ class VideoReceiver {
     private fun softwareDecoderName(): String =
         if (mimeType == MIME_TYPE_HEVC) "c2.android.hevc.decoder" else "c2.android.avc.decoder"
 
-    /**
-     * seq → nanoTime the frame finished arriving, so the render callback can
-     * report how much of the end-to-end latency was spent on this device
-     * rather than on the wire. Bounded and cheap: a plain ring, since frames
-     * are rendered in the order they arrive.
-     */
-    private val arrivalSeq = IntArray(ARRIVAL_RING)
-    private val arrivalNanos = LongArray(ARRIVAL_RING)
-    @Volatile private var arrivalWrite = 0
+    private val timings = FrameTimings { Log.i(TAG, it) }
 
-    /**
-     * Splits the on-device time into "decoder produced the frame" and "the
-     * compositor put it on screen". Without this the two are indistinguishable,
-     * and they call for completely different fixes — decoder settings versus
-     * refresh rate and composition path.
-     */
-    private val releaseNanos = LongArray(ARRIVAL_RING)
-    private var decodeSumUs = 0L
-    private var presentSumUs = 0L
-    private var splitCount = 0
-    private var lastSplitLogNanos = 0L
-
-    private fun noteReleased(seq: Int) {
-        for (n in 0 until ARRIVAL_RING) {
-            val i = (arrivalWrite - 1 - n + ARRIVAL_RING * 2) % ARRIVAL_RING
-            if (arrivalSeq[i] == seq) {
-                releaseNanos[i] = System.nanoTime()
-                return
-            }
-        }
-    }
-
-    private fun noteArrival(seq: Int) {
-        val i = arrivalWrite % ARRIVAL_RING
-        arrivalSeq[i] = seq
-        arrivalNanos[i] = System.nanoTime()
-        // Wrapped at a multiple of the ring so the lookups' modulo arithmetic
-        // stays valid; unbounded, it would go negative after 2^31 frames and
-        // index the arrays out of range.
-        arrivalWrite = (arrivalWrite + 1) % (ARRIVAL_RING * 1024)
-    }
-
-    /** Microseconds between the frame arriving and it being on screen, or -1. */
-    private fun decodeMicrosFor(seq: Int): Int {
-        for (n in 0 until ARRIVAL_RING) {
-            val i = (arrivalWrite - 1 - n + ARRIVAL_RING * 2) % ARRIVAL_RING
-            if (arrivalSeq[i] == seq && arrivalNanos[i] != 0L) {
-                val now = System.nanoTime()
-                val total = ((now - arrivalNanos[i]) / 1000L)
-                    .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-
-                // Attribute the time: decode = arrival → buffer released,
-                // present = released → actually on screen (composition+vsync).
-                val rel = releaseNanos[i]
-                if (rel > arrivalNanos[i]) {
-                    decodeSumUs += (rel - arrivalNanos[i]) / 1000L
-                    presentSumUs += (now - rel) / 1000L
-                    splitCount++
-                    if (now - lastSplitLogNanos > 5_000_000_000L && splitCount > 0) {
-                        Log.i(
-                            TAG,
-                            "on-device split: decode ${decodeSumUs / splitCount / 1000.0}ms " +
-                                "present ${presentSumUs / splitCount / 1000.0}ms " +
-                                "($splitCount frames)"
-                        )
-                        lastSplitLogNanos = now
-                        decodeSumUs = 0; presentSumUs = 0; splitCount = 0
-                    }
-                }
-                return total
-            }
-        }
-        return -1
+    fun markPause(id: Long): String {
+        val summary = timings.pauseSummary(System.nanoTime())
+        Log.i(TAG, "Pause $id tablet: $summary")
+        return summary
     }
 
     /** Initial decoder format hint; the decoder adapts to the SPS anyway. */
@@ -302,10 +232,11 @@ class VideoReceiver {
             // rides along as the presentation timestamp.
             val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
             frameCallbackThread = cbThread
-            codec.setOnFrameRenderedListener({ _, presentationTimeUs, _ ->
+            codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderedAt ->
+                val callbackAt = System.nanoTime()
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
                     val seq = seqFromPts(presentationTimeUs)
-                    onFrameRendered?.invoke(seq, decodeMicrosFor(seq))
+                    onFrameRendered?.invoke(seq, timings.onRendered(seq, renderedAt, callbackAt))
                 }
             }, Handler(cbThread.looper))
 
@@ -358,6 +289,7 @@ class VideoReceiver {
                     val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
+                        timings.noteReleased(seq, System.nanoTime())
                         codec.releaseOutputBuffer(index, true)
                         lastOutputNanos = System.nanoTime()
                         queuedSinceOutput.set(0)
@@ -365,7 +297,6 @@ class VideoReceiver {
                         // ever produces keyframes shows exactly one frame per
                         // restart. Thirty in a row is.
                         if (++outputsSinceStall >= 30) outputStalls = 0
-                        noteReleased(seq)
                         frameCounter.incrementAndGet()
                         rendered++
                         if (rendered <= 2) Log.i(TAG, "Rendered output frame #$rendered")
@@ -474,6 +405,7 @@ class VideoReceiver {
                         flush()
                     }
                 }
+                timings.resetHistory()
                 Log.i(TAG, "Connected to video stream")
 
                 val sizeHeader = ByteArray(4)
@@ -521,11 +453,11 @@ class VideoReceiver {
                                     ((packetBuf[2].toInt() and 0xFF) shl 16) or
                                     ((packetBuf[3].toInt() and 0xFF) shl 8) or
                                     (packetBuf[4].toInt() and 0xFF)
+                            timings.noteArrival(seq, System.nanoTime())
                             if (firstFrame) {
                                 firstFrame = false
                                 onConnected?.invoke()
                             }
-                            noteArrival(seq)
                             feedDecoder(
                                 codec, packetBuf, FRAME_HEADER_SIZE,
                                 frameSize - FRAME_HEADER_SIZE, false,

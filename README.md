@@ -97,8 +97,8 @@ constant-quality encoding):
 | HEVC, NVENC | 15–18 ms | 20–23 ms |
 | Wi-Fi fallback (H.264) | 22.8 ms | 78.6 ms, worst frames in seconds |
 
-The tablet's hardware decoder is most of the budget (~15 ms), the USB hop
-5–7 ms, the encoder under 1 ms. Method, CPU figures and limitations in
+These are host round trips from encoder output to receipt of the tablet’s
+render acknowledgement. The historical tablet times include callback delivery. Method, CPU figures and limitations in
 [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Compared with the alternatives

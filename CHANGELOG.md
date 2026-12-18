@@ -9,6 +9,8 @@ Full notes for each version are on the
 
 - Keep EVDI mode changes responsive when the encoder stops reading. The FIFO writer finishes a partial frame and releases the old buffer without holding up the mode change ([#88](https://github.com/majmichu1/UScreen/pull/88) by ahmed100553).
 
+- The stats overlay can mark a pause in both the tablet and daemon logs. Tablet frame times now use Android’s reported render timestamp so that a delayed callback can be identified separately. The daemon log line "encode→display" is now "encode→ack" ([#90](https://github.com/majmichu1/UScreen/pull/90) by ahmed100553).
+
 ## 1.2.20 — 2026-12-13
 
 - New "Avoid display cutout" switch in the app's settings. It keeps the picture out of the notch or camera hole and reports the smaller area to the host, so the virtual monitor is sized to fit. Off by default; with it off nothing changes. This release needs the new app on the tablet ([#75](https://github.com/majmichu1/UScreen/pull/75) by italovisconti, for [#70](https://github.com/majmichu1/UScreen/issues/70)).

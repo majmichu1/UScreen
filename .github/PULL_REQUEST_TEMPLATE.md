@@ -5,7 +5,7 @@
 ## How it was tested
 
 Hardware, distribution, tablet. If latency is involved, the daemon's
-`Latency encode→display` line before and after.
+`Latency encode→ack` (`Latency encode→display` in older releases) line before and after.
 
 - [ ] `cargo test` and `cargo clippy` are clean
 - [ ] Both sides updated if the app/daemon protocol changed

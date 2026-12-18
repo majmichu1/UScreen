@@ -7,13 +7,12 @@
 //! the two machines, which is what makes naive "timestamp in the stream"
 //! approaches useless.
 //!
-//! What this measures is `encoder output → visible on the tablet`: transport
-//! queueing, decode and render. The helper reports its own capture→FIFO delay
-//! separately on stderr; the two together account for the whole pipeline.
+//! The host measures encoder output to acknowledgement, including callback delivery
+//! on Android and the return trip. The helper reports capture→FIFO separately.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 /// How many in-flight frames to remember. At 60 fps this is ~4s of history,
@@ -30,14 +29,13 @@ struct Inner {
     sent: VecDeque<(u32, Instant)>,
     /// Round-trip latencies in microseconds, for the current report window.
     samples: Vec<u32>,
-    /// Of that round trip, the part the tablet spent decoding and rendering.
-    /// The remainder is what the transport costs — which is what decides
-    /// whether a different transport is worth building.
+    /// Arrival to Android render callback delivery, reported by the tablet.
     decode_samples: Vec<u32>,
     /// Frames that were sent but whose acknowledgement never arrived before
     /// they aged out — a direct sign of frames being dropped downstream.
     lost: u64,
     last_report: Option<Instant>,
+    encoded_history: VecDeque<(Instant, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -53,14 +51,36 @@ impl LatencyTracker {
     /// An access unit just left the encoder.
     pub fn on_encoded(&self, seq: u32) {
         let Ok(mut g) = self.inner.lock() else { return };
-        if g.last_report.is_none() {
-            g.last_report = Some(Instant::now());
+        let now = Instant::now();
+        g.last_report.get_or_insert(now);
+        if g.encoded_history.len() == MAX_SAMPLES {
+            g.encoded_history.pop_front();
         }
-        g.sent.push_back((seq, Instant::now()));
+        g.encoded_history.push_back((now, seq));
+        g.sent.push_back((seq, now));
         while g.sent.len() > MAX_TRACKED {
             g.sent.pop_front();
             g.lost += 1;
         }
+    }
+
+    pub fn mark_pause(&self, id: u64) {
+        let Ok(g) = self.inner.lock() else { return };
+        let now = Instant::now();
+        let age = |t: Instant| now.duration_since(t).as_millis();
+        let history = &g.encoded_history;
+        let recent = |t: Instant| now.duration_since(t) <= Duration::from_secs(8);
+        let frames = history.iter().rev().take_while(|(t, _)| recent(*t)).count();
+        let max_gap_ms = history
+            .iter()
+            .zip(history.iter().skip(1))
+            .rev()
+            .take_while(|(_, (t, _))| recent(*t))
+            .map(|((a, _), (b, _))| (*b - *a).as_millis())
+            .max();
+        let latest = history.back().map(|(t, seq)| (age(*t), *seq));
+        drop(g);
+        info!("Pause {id} host receipt: last 8s encoder output frames={frames} max_gap_ms={max_gap_ms:?} latest(age_ms,seq)={latest:?}.");
     }
 
     /// The tablet reports that this frame is on screen.
@@ -118,7 +138,7 @@ impl LatencyTracker {
         };
         let total_p50 = pct(&s, 0.50);
         info!(
-            "Latency encode→display: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)",
+            "Latency encode→ack: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)",
             total_p50,
             pct(&s, 0.95),
             pct(&s, 1.0),
@@ -127,17 +147,32 @@ impl LatencyTracker {
             lost
         );
 
-        // The split is what tells us where to spend effort: a large decode
-        // share means a different transport would buy nothing.
         if !d.is_empty() {
             d.sort_unstable();
             let decode_p50 = pct(&d, 0.50);
             info!(
-                "  of which tablet decode+render p50 {:.1}ms  p95 {:.1}ms  → wire ~{:.1}ms",
+                "  tablet arrival→callback p50 {:.1}ms  p95 {:.1}ms",
                 decode_p50,
-                pct(&d, 0.95),
-                (total_p50 - decode_p50).max(0.0)
+                pct(&d, 0.95)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acknowledged_frames_remain_in_the_bounded_pause_history() {
+        let tracker = LatencyTracker::new();
+        for seq in 0..(MAX_SAMPLES as u32 + 1) {
+            tracker.on_encoded(seq);
+        }
+        tracker.on_rendered(MAX_SAMPLES as u32, 10);
+        let history = tracker.inner.lock().unwrap();
+        assert!(history.sent.is_empty());
+        assert_eq!(history.encoded_history.len(), MAX_SAMPLES);
+        assert_eq!(history.encoded_history.front().unwrap().1, 1);
     }
 }

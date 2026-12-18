@@ -47,7 +47,8 @@ body:
     id: latency
     attributes:
       label: Latency line from the daemon log (optional)
-      placeholder: "Latency encode→display: p50 19.3ms p95 22.9ms"
+      description: Older daemon versions call this encode→display.
+      placeholder: "Latency encode→ack: p50 19.3ms p95 22.9ms"
   - type: textarea
     id: notes
     attributes:
