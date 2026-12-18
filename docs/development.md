@@ -99,8 +99,8 @@ OPTIONS (override ~/.config/uscreen/config.toml for this run only)
 
 `quality` is what governs picture quality; `bitrate` is only a ceiling for
 bursts. On a static desktop the stream sits far below it; under sustained
-motion it can sit at the ceiling, where a high value adds decode latency on
-the tablet (see [benchmarks](benchmarks.md#bitrate-cap-under-sustained-motion)).
+motion it can sit at the ceiling, where a high value added decode latency on
+the tablet in a test with NVENC on one tablet (see [benchmarks](benchmarks.md#bitrate-cap-under-sustained-motion)).
 
 ## Optional in-process encoder
 
