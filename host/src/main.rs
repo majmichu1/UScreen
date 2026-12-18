@@ -451,7 +451,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             if !cli_overrides.6 { cfg.stream_scale = s.stream_scale; }
             // And against this tablet's serial, so the next session with it
             // builds the right display immediately instead of rebuilding.
-            if let Some(serial) = serial_rx_save.borrow().clone() {
+            if let Some(serial) = serial_rx_save.borrow().clone().filter(|_| cfg.auto_resolution) {
                 let p = cfg.tablets.entry(serial).or_default();
                 if s.width > 0 && s.height > 0 {
                     p.width = s.width;
@@ -1106,6 +1106,9 @@ async fn adb_monitor(
                                 continue;
                             }
                             let mut cfg = config::FileConfig::load();
+                            if !cfg.auto_resolution {
+                                continue;
+                            }
                             let p = cfg.tablets.entry(serial_for_save.clone()).or_default();
                             let before = p.clone();
                             p.width = s.width;
@@ -1383,13 +1386,35 @@ async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture:
         }
         return;
     };
+    settings_tx.send_if_modified(|current| {
+        let updated = settings_for_tablet(current, &p, cfg.auto_resolution);
+        if updated == *current {
+            return false;
+        }
+        info!(
+            "Known tablet {}{}: {}x{} ({}x{} mm) — building the display for it straight away",
+            serial,
+            if p.label.is_empty() { String::new() } else { format!(" ({})", p.label) },
+            updated.width, updated.height, updated.width_mm, updated.height_mm
+        );
+        *current = updated;
+        true
+    });
+}
+
+fn settings_for_tablet(
+    current: &capture::EncoderSettings,
+    p: &config::TabletProfile,
+    auto_resolution: bool,
+) -> capture::EncoderSettings {
+    let mut s = current.clone();
     if !p.has_display() {
-        return;
+        return s;
     }
-    let mut s = settings_tx.borrow().clone();
-    let before = (s.width, s.height, s.width_mm, s.height_mm, s.fps, s.bitrate, s.quality, s.stream_scale);
-    s.width = p.width;
-    s.height = p.height;
+    if auto_resolution {
+        s.width = p.width;
+        s.height = p.height;
+    }
     if p.width_mm > 0 && p.height_mm > 0 {
         s.width_mm = p.width_mm;
         s.height_mm = p.height_mm;
@@ -1398,16 +1423,7 @@ async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture:
     if let Some(v) = p.bitrate { s.bitrate = v; }
     if let Some(v) = p.quality { s.quality = v; }
     if let Some(v) = p.stream_scale { s.stream_scale = v.max(1); }
-    if before == (s.width, s.height, s.width_mm, s.height_mm, s.fps, s.bitrate, s.quality, s.stream_scale) {
-        return;
-    }
-    info!(
-        "Known tablet {}{}: {}x{} ({}x{} mm) — building the display for it straight away",
-        serial,
-        if p.label.is_empty() { String::new() } else { format!(" ({})", p.label) },
-        s.width, s.height, s.width_mm, s.height_mm
-    );
-    let _ = settings_tx.send(s);
+    s
 }
 
 async fn app_running(serial: &str) -> Option<bool> {
@@ -1961,6 +1977,27 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_respects_manual_resolution_and_restores_tablet_settings() {
+        let current = capture::EncoderSettings {
+            width: 1920, height: 1200, width_mm: 0, height_mm: 0, fps: 30,
+            encoder: "libx264".into(), bitrate: 30000, quality: 18, stream_scale: 1,
+        };
+        let mut profile = config::TabletProfile {
+            width: 2560, height: 1600, width_mm: 266, height_mm: 166,
+            fps: Some(60), ..Default::default()
+        };
+        for (auto, size) in [(false, (1920, 1200)), (true, (2560, 1600))] {
+            let s = settings_for_tablet(&current, &profile, auto);
+            assert_eq!((s.width, s.height), size);
+            assert_eq!((s.width_mm, s.height_mm, s.fps), (266, 166, 60));
+        }
+        // Manual mode may never have learned panel dimensions.
+        profile.width = 0;
+        profile.height = 0;
+        assert_eq!(settings_for_tablet(&current, &profile, false), current);
+    }
 
     #[test]
     fn automatic_tablet_limit_is_default_and_numbers_round_trip() {
