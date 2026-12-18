@@ -46,6 +46,8 @@ struct FileConfig {
     tablets: toml::value::Table,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
     pointer_handoff: bool,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
+    follow_rotation: bool,
     auto_resolution: bool,
     video_port: u16,
     input_port: u16,
@@ -73,6 +75,7 @@ impl Default for FileConfig {
             vaapi_device: String::new(),
             tablets: toml::value::Table::new(),
             pointer_handoff: true,
+            follow_rotation: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,
@@ -993,6 +996,14 @@ impl eframe::App for App {
                         .on_hover_text(
                             "Off: the pen and touch only drive the tablet's screen, \
                              and the mouse cursor stays wherever it was.",
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.follow_rotation,
+                            "Turn the tablet's screen with the tablet",
+                        )
+                        .on_hover_text(
+                            "Held in portrait, the desktop stands up. Follows the tablet's \
+                             auto-rotate setting. GNOME on Wayland only for now.",
                         );
                         let mut auto = status.autostart;
                         if ui

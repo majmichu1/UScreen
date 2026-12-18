@@ -14,6 +14,7 @@ mod kwin;
 mod input;
 mod latency;
 mod osk;
+mod rotation;
 mod runtime;
 mod stream;
 mod tray;
@@ -497,6 +498,18 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         None
     };
 
+    // How the tablet is held, and its screen turned to match, per its
+    // auto-rotate setting. Follows whichever tablet the adb monitor names.
+    let (orientation_tx, orientation_rx) = watch::channel(None::<rotation::Orientation>);
+    let orientation_handle = file_cfg.follow_rotation.then(|| {
+        let serial_rx = serial_rx.clone();
+        let shutdown_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move { rotation::watch(serial_rx, shutdown_rx, orientation_tx).await })
+    });
+    let rotation_handle = file_cfg.follow_rotation.then(|| {
+        tokio::spawn(async move { rotation::follow_screen(orientation_rx).await })
+    });
+
     let tray_mode_tx = mode_tx.clone();
     let tray_shutdown_tx = shutdown_tx.clone();
     let tray_handle = tokio::spawn(async move {
@@ -588,6 +601,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     save_handle.abort();
     mode_save_handle.abort();
     tray_handle.abort();
+    for h in [orientation_handle, rotation_handle].into_iter().flatten() {
+        h.abort();
+    }
     if let Some(h) = update_handle {
         h.abort();
     }
