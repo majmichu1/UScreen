@@ -5,7 +5,9 @@ Full notes for each version are on the
 
 ## Unreleased
 
-- Reconnecting a known tablet now keeps the configured width and height when automatic resolution is off. Its saved native size is available again when automatic resolution is turned back on.
+- Reconnecting a known tablet now keeps the configured width and height when automatic resolution is off. Its saved native size is available again when automatic resolution is turned back on ([#89](https://github.com/majmichu1/UScreen/pull/89) by ahmed100553).
+
+- Keep EVDI mode changes responsive when the encoder stops reading. The FIFO writer finishes a partial frame and releases the old buffer without holding up the mode change ([#88](https://github.com/majmichu1/UScreen/pull/88) by ahmed100553).
 
 ## 1.2.20 — 2026-12-13
 

@@ -118,7 +118,6 @@ static int cmp_int(const void *a, const void *b) {
 }
 
 static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
-static volatile int g_writer_busy = 0;     /* writer is streaming g_write to the FIFO */
 static volatile int g_mode_generation = 0; /* bumped on every mode change */
 static volatile long long g_grab_count = 0;
 
@@ -640,21 +639,6 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_mode_generation++;
     pthread_mutex_unlock(&g_swap_mutex);
 
-    /* Wait (bounded) for the writer to finish any in-flight write before
-       freeing the buffer it's reading. Writer stalls are bounded because
-       FIFO writes poll with a timeout, but never spin here forever — a
-       stuck event loop blocks KWin's output handling. */
-    for (int i = 0; i < 1000 && g_writer_busy; i++)
-        usleep(1000);
-    if (g_writer_busy) {
-        fprintf(stderr, "[evdi-helper] Writer stuck during mode change — leaking old buffers\n");
-        /* Deliberately leak instead of freeing under the writer: a one-off
-           leak beats a use-after-free. */
-        g_fill = NULL;
-        g_latest = NULL;
-        g_write = NULL;
-    }
-
     /* The kernel must drop its reference to the old framebuffer BEFORE we
        free it — freeing first is a use-after-free during a pending grab. */
     if (g_buffer_registered) {
@@ -816,9 +800,6 @@ static int try_open_fifo(void) {
     int fd = open(g_fifo_path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0)
         return -1;
-    /* Switch back to blocking writes once connected */
-    int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     /* A large request can be refused while a smaller increase is allowed.
        Avoid hundreds of small round-trips with the encoder in that case. */
     for (int size = 1 << 20; size >= 1 << 16; size >>= 1)
@@ -837,7 +818,7 @@ static int try_open_fifo(void) {
    frame goes out as soon as it exists, and the minimum-interval check below
    still caps the rate.
 
-   Blocking writes here never stall capture, and the FIFO is reopened
+   FIFO writes run outside the swap lock, and the FIFO is reopened
    automatically when the encoder restarts. */
 static void *writer_thread(void *arg) {
     (void)arg;
@@ -858,7 +839,6 @@ static void *writer_thread(void *arg) {
             }
         }
 
-        int size;
         pthread_mutex_lock(&g_swap_mutex);
         /* Fresh frames signal this condition immediately. While idle, sleep
            until the keepalive instead of waking on every frame-rate tick. */
@@ -906,13 +886,6 @@ static void *writer_thread(void *arg) {
             have_frame = 1;
             fresh = 1;
         }
-        size = g_packed_size;
-        g_writer_busy = have_frame;
-        pthread_mutex_unlock(&g_swap_mutex);
-
-        if (!have_frame)
-            continue;  /* nothing grabbed yet for this mode */
-
         /* Nothing changed on screen: don't re-send the identical frame.
            A motionless desktop was still pushing 60 full NV12 frames a second
            through the FIFO — 8.2MB each, roughly half a gigabyte per second of
@@ -920,11 +893,15 @@ static void *writer_thread(void *arg) {
            transmit no new information. The occasional keepalive keeps the
            encoder and the client's read timeout alive. */
         long long now_ms_write = now_ms();
-        if (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS) {
-            g_writer_busy = 0;
+        if (!have_frame || (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS)) {
+            pthread_mutex_unlock(&g_swap_mutex);
             continue;
         }
         g_last_write_ms = now_ms_write;
+        int size = g_packed_size;
+        unsigned char *frame = g_write;
+        g_write = NULL;  /* Owned by this write, even if the mode changes. */
+        pthread_mutex_unlock(&g_swap_mutex);
 
         /* Rate limit against an absolute schedule, never against "now".
            Rebasing on now would add the wait and write time to every period,
@@ -949,15 +926,17 @@ static void *writer_thread(void *arg) {
             next_allowed.tv_sec += 1;
         }
 
-        /* Bounded write: if the encoder stops reading for >250ms per chunk
-           it is stalled or dead — close the FIFO and resync on reopen.
-           An unbounded write() here would wedge the whole helper. */
-        const unsigned char *ptr = g_write;
+        /* Finish a partial raw frame before starting another. The timed
+           poll and nonblocking write keep shutdown bounded if a reader stalls. */
+        const unsigned char *ptr = frame;
         size_t remaining = (size_t)size;
         while (remaining > 0 && g_running) {
             struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
             int pr = poll(&wfd, 1, 250);
-            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP))) {
+            /* A reader that stays open still expects the rest of a partial frame. */
+            if ((pr < 0 && errno == EINTR) || (pr == 0 && remaining < (size_t)size))
+                continue;
+            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
@@ -965,7 +944,7 @@ static void *writer_thread(void *arg) {
             }
             ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
             if (written <= 0) {
-                if (errno == EINTR) continue;
+                if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
                 fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
@@ -974,7 +953,11 @@ static void *writer_thread(void *arg) {
             ptr += written;
             remaining -= (size_t)written;
         }
-        g_writer_busy = 0;
+        pthread_mutex_lock(&g_swap_mutex);
+        if (frame_generation == g_mode_generation)
+            g_write = frame;
+        else
+            free(frame);
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */
@@ -984,6 +967,7 @@ static void *writer_thread(void *arg) {
             if (d >= 0 && d < 1000000)
                 g_lat_us[g_lat_count++] = (int)d;
         }
+        pthread_mutex_unlock(&g_swap_mutex);
     }
     return NULL;
 }
