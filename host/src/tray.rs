@@ -186,7 +186,21 @@ fn open_settings() {
         .and_then(|p| p.parent().map(|d| d.join("uscreen-gui")))
         .filter(|p| p.exists());
     let program = sibling.unwrap_or_else(|| std::path::PathBuf::from("uscreen-gui"));
-    match std::process::Command::new(&program).spawn() {
+    // Under the systemd user service, start it in a scope of its own: as a
+    // child of the daemon it would live inside uscreen.service, and stopping
+    // or restarting the service (which Apply & restart does) would kill the
+    // settings window along with the daemon. Directly if that cannot run.
+    let scoped = std::env::var_os("INVOCATION_ID").is_some().then(|| {
+        std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--"])
+            .arg(&program)
+            .spawn()
+    });
+    let spawned = match scoped {
+        Some(Ok(child)) => Ok(child),
+        _ => std::process::Command::new(&program).spawn(),
+    };
+    match spawned {
         Ok(_) => info!("Opened settings from the tray"),
         Err(e) => warn!("Could not launch uscreen-gui: {}", e),
     }
