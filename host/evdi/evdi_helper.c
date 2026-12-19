@@ -562,6 +562,20 @@ static int compare_rect(struct evdi_rect r, uint32_t mask, unsigned char *change
     return changed;
 }
 
+/* The fill buffer may be several frames behind the RGB reference. */
+static void reuse_unchanged_rows(const unsigned char *previous,
+                                const unsigned char *changed_rows) {
+    const size_t uv_start = (size_t)g_out_w * g_out_h;
+    for (int cy = 0; cy < g_chroma_rows; cy++) {
+        if (!row_is_dirty(g_dirty_fill, cy) || row_is_dirty(changed_rows, cy))
+            continue;
+        size_t offset = (size_t)cy * g_out_w;
+        memcpy(g_fill + 2 * offset, previous + 2 * offset, 2 * g_out_w);
+        memcpy(g_fill + uv_start + offset, previous + uv_start + offset, g_out_w);
+    }
+    memcpy(g_dirty_fill, changed_rows, (size_t)g_dirty_bytes);
+}
+
 static int framebuffer_changed(const struct evdi_rect *rects, int n) {
     if (!g_reference_valid || !g_reference_frame || g_mode_bpp != 4) {
         pthread_mutex_lock(&g_swap_mutex);
@@ -585,8 +599,7 @@ static int framebuffer_changed(const struct evdi_rect *rects, int n) {
         for (int i = 0; i < n; i++)
             changed |= compare_rect(rects[i], mask, changed_rows);
 
-        /* Conversion also snapshots stale rows in the fill buffer. Check
-           those rows before the snapshot can hide an unreported change. */
+        /* A stale row can contain cursor changes outside the damage list. */
         if (changed) {
             int rows = 2 * g_scale;
             for (int cy = 0; cy < g_chroma_rows; cy++) {
@@ -599,15 +612,16 @@ static int framebuffer_changed(const struct evdi_rect *rects, int n) {
     }
     if (!changed) return 0;
 
-    /* Preserve each triple buffer's older outstanding rows; add only real new
-       changes, not the compositor's possibly full-output damage hint. */
     pthread_mutex_lock(&g_swap_mutex);
+    /* The previous frame stays valid after unlock until we publish its successor. */
+    const unsigned char *previous = g_latest_valid ? g_latest : g_write;
     for (int i = 0; i < g_dirty_bytes; i++) {
-        g_dirty_fill[i]   |= changed_rows[i];
+        if (!previous) g_dirty_fill[i] |= changed_rows[i];
         g_dirty_latest[i] |= changed_rows[i];
         g_dirty_write[i]  |= changed_rows[i];
     }
     pthread_mutex_unlock(&g_swap_mutex);
+    if (previous) reuse_unchanged_rows(previous, changed_rows);
     return 1;
 }
 
