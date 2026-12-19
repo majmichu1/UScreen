@@ -1464,15 +1464,14 @@ impl CaptureManager {
                 .flat_map(|frame| packetizer.push_frame(frame))
                 .collect();
 
+            // A native keyframe can exceed 1 MiB. The AVI demuxer needs the
+            // entire frame before the packetizer can see its headers.
             if !config_extracted {
                 if let Some(config) = packetizer.codec_config() {
                     info!("Extracted codec config (SPS+PPS): {} bytes", config.len());
                     if let Ok(mut cc) = codec_config.lock() {
                         *cc = Some(config);
                     }
-                    config_extracted = true;
-                } else if total > 1024 * 1024 {
-                    warn!("Could not find SPS/PPS in first 1MB of stream");
                     config_extracted = true;
                 }
             }
@@ -1893,6 +1892,34 @@ mod tests {
     /// A slice NAL whose first payload bit is `first_slice_segment_in_pic_flag`.
     fn hevc_slice(nal_type: u8, first_in_pic: bool) -> Vec<u8> {
         hevc_nal(nal_type, &[if first_in_pic { 0x80 } else { 0x00 }, 0x00])
+    }
+
+    #[tokio::test]
+    async fn caches_the_codec_config_when_the_first_avi_frame_exceeds_one_mib() {
+        let headers = [
+            hevc_nal(HEVC_NAL_VPS, &[1, 2]),
+            hevc_nal(HEVC_NAL_SPS, &[3, 4]),
+            hevc_nal(HEVC_NAL_PPS, &[5, 6]),
+        ]
+        .concat();
+        let mut frame = headers.clone();
+        frame.extend(hevc_slice(19, true));
+        frame.resize(2 * 1024 * 1024, 0x55);
+        let mut avi = b"movi00dc".to_vec();
+        avi.extend((frame.len() as u32).to_le_bytes());
+        avi.extend(frame);
+        let (tx, _) = crate::stream::video_channel();
+        let config = Arc::new(Mutex::new(None));
+        CaptureManager::read_loop(
+            &avi[..],
+            tx,
+            config.clone(),
+            crate::latency::LatencyTracker::new(),
+            Codec::Hevc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.lock().unwrap().as_deref(), Some(headers.as_slice()));
     }
 
     #[test]
