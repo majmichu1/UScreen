@@ -208,7 +208,7 @@ impl CaptureConfig {
         // Four workers matched the throughput of eight on 2960x1848
         // video. The helper uses AVX2 only for whole 16-pixel blocks.
         #[cfg(target_arch = "x86_64")]
-        if self.fps <= 90
+        if self.fps <= 120
             && self.width <= 2960
             && self.height <= 1848
             && self.width.is_multiple_of(16)
@@ -1852,12 +1852,15 @@ mod tests {
         let expected = std::is_x86_feature_detected!("avx2").then_some(4);
         #[cfg(not(target_arch = "x86_64"))]
         let expected = None;
-        assert_eq!(config.conversion_threads(), expected);
+        for fps in [90, 120] {
+            config.fps = fps;
+            assert_eq!(config.conversion_threads(), expected);
+        }
         for (width, height, fps, scale) in [
             (2958, 1848, 90, 1),
             (2976, 1848, 90, 1),
             (2960, 1850, 90, 1),
-            (2960, 1848, 91, 1),
+            (2960, 1848, 121, 1),
             (2960, 1848, 90, 2),
         ] {
             let config = CaptureConfig {
