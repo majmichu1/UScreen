@@ -380,6 +380,87 @@ static void *measured_writer(void *arg) {
     return result;
 }
 
+static void read_pixels(int fd, unsigned char *dst, size_t size) {
+    while (size) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        assert(poll(&pfd, 1, 1500) == 1);
+        ssize_t n = read(fd, dst, size);
+        assert(n > 0);
+        dst += n;
+        size -= (size_t)n;
+    }
+}
+
+static void check_nv12(const unsigned char *frame, int y, int u, int v) {
+    int pixels = g_out_w * g_out_h;
+    for (int i = 0; i < pixels; i++) assert(frame[i] == y);
+    for (int i = pixels; i < g_packed_size; i += 2)
+        assert(frame[i] == u && frame[i + 1] == v);
+}
+
+static void fifo_backpressure(void) {
+    mode(320, 240, FOURCC('X','R','2','4'));
+    int fds[2];
+    assert(pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0);
+    int capacity = fcntl(fds[1], F_SETPIPE_SZ, 4096);
+    assert(capacity > 0 && capacity < g_packed_size);
+    unsigned char *received = malloc(g_packed_size);
+    assert(received);
+    g_capture_fifo_fd = fds[1];
+    g_fifo_path = "";
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    /* Pause mid-frame longer than one poll timeout. */
+    read_pixels(fds[0], received, 1);
+    memset(g_framebuffer, 0, g_fb_size);
+    for (int y = 0; y < g_mode_h; y++)
+        for (int x = 0; x < g_mode_w; x++)
+            g_framebuffer[y * g_mode_stride + x * 4 + g_off_r] = 255;
+    grab_now();
+    usleep(300000);
+    read_pixels(fds[0], received + 1, g_packed_size - 1);
+    check_nv12(received, 37, 128, 128);
+
+    /* The last page of the red frame must survive buffer reuse. */
+    read_pixels(fds[0], received, g_packed_size - 64);
+    memset(g_framebuffer, 255, g_fb_size);
+    grab_now();
+    long long start = now_ms();
+    for (;;) {
+        pthread_mutex_lock(&g_swap_mutex);
+        int taken = !g_latest_valid;
+        pthread_mutex_unlock(&g_swap_mutex);
+        if (taken) break;
+        assert(now_ms() - start < 1500);
+        usleep(1000);
+    }
+    memset(g_framebuffer, 0x80, g_fb_size);
+    grab_now();
+    memset(g_framebuffer, 0, g_fb_size);
+    grab_now();
+    read_pixels(fds[0], received + g_packed_size - 64, 64);
+    check_nv12(received, 63, 103, 240);
+    read_pixels(fds[0], received, g_packed_size);
+    check_nv12(received, 235, 128, 128);
+    read_pixels(fds[0], received, g_packed_size);
+    check_nv12(received, 16, 128, 128);
+
+    memset(g_framebuffer, 255, g_fb_size);
+    grab_now();
+    read_pixels(fds[0], received, 1);
+    assert(received[0] == 235);
+    mode(8, 8, FOURCC('X','R','2','4'));
+    g_running = 0;
+    close(fds[0]);
+    pthread_join(writer, NULL);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    free(received);
+    puts("PASS: FIFO backpressure, buffer rotation and mode change during a write");
+}
+
 static void fifo_keepalive(void) {
     mode(4, 4, FOURCC('X','R','2','4'));
     black_frame();
@@ -469,6 +550,7 @@ static void no_reference_memory(void) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -492,6 +574,7 @@ int main(int argc, char **argv) {
         vectorized_colour_blocks();
         native_conversion_parity();
     }
+    fifo_backpressure();
     fifo_keepalive();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);
