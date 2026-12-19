@@ -33,6 +33,7 @@ static unsigned char *g_framebuffer = NULL;
    capture compares only after they join. Damage need not mean changed pixels. */
 static unsigned char *g_reference_frame = NULL;
 static int g_reference_valid = 0;
+static enum { NEED_FULL_CHECK, CHECKED_FULL, CHECKED_PARTIAL } g_frame_check = NEED_FULL_CHECK;
 static int g_fb_size = 0;
 static int g_mode_w = 0;
 static int g_mode_h = 0;
@@ -522,11 +523,53 @@ static inline int rgb_row_changed(const u32a *src, const u32a *ref,
     return 0;
 }
 
-static int framebuffer_changed(void) {
-    if (!g_reference_frame || g_mode_bpp != 4)
-        return 1;  /* allocation failure/unsupported layout: keep streaming */
+/* EVDI uses exclusive right and bottom edges. Reject the whole list if
+   any rectangle is invalid. A full scan also bounds the cost of overlaps. */
+static int use_partial_damage(const struct evdi_rect *rects, int n) {
+    uint64_t remaining = (uint64_t)g_mode_w * g_mode_h;
+    for (int i = 0; i < n; i++) {
+        const struct evdi_rect *r = &rects[i];
+        if (r->x1 < 0 || r->x1 >= r->x2 || r->x2 > g_mode_w ||
+            r->y1 < 0 || r->y1 >= r->y2 || r->y2 > g_mode_h)
+            return 0;
+        uint64_t area = (uint64_t)(r->x2 - r->x1) * (r->y2 - r->y1);
+        if (area >= remaining) return 0;
+        remaining -= area;
+    }
+    return n > 0;
+}
 
-    if (!g_reference_valid) return 1;
+static int compare_rect(struct evdi_rect r, uint32_t mask, unsigned char *changed_rows) {
+    int width = g_scale == 1 ? g_mode_w : g_out_w * g_scale;
+    if (r.x2 > width) r.x2 = width;
+    if (r.y2 > g_mode_h) r.y2 = g_mode_h;
+    if (r.x1 >= r.x2) return 0;
+    int span = r.x2 - r.x1;
+    int changed = 0;
+    for (int y = r.y1; y < r.y2; y++) {
+        int cy = y / (2 * g_scale);
+        if (cy >= g_chroma_rows) break;
+        if (row_is_dirty(changed_rows, cy)) continue;
+        size_t offset = (size_t)y * g_mode_stride + (size_t)r.x1 * 4;
+        const u32a *src = (const u32a *)(g_framebuffer + offset);
+        const u32a *ref = (const u32a *)(g_reference_frame + offset);
+        if (memcmp(src, ref, (size_t)span * 4) == 0 ||
+            !rgb_row_changed(src, ref, span, mask))
+            continue;
+        changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
+        changed = 1;
+    }
+    return changed;
+}
+
+static int framebuffer_changed(const struct evdi_rect *rects, int n) {
+    if (!g_reference_valid || !g_reference_frame || g_mode_bpp != 4) {
+        pthread_mutex_lock(&g_swap_mutex);
+        if (rects) mark_damage(rects, n);
+        else mark_all_dirty();
+        pthread_mutex_unlock(&g_swap_mutex);
+        return 1;
+    }
 
     unsigned char channels[4] = {0};
     channels[g_off_r] = channels[g_off_g] = channels[g_off_b] = 0xff;
@@ -535,22 +578,24 @@ static int framebuffer_changed(void) {
     unsigned char changed_rows[g_dirty_bytes];
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
-    int width = g_scale == 1 ? g_mode_w : g_out_w * g_scale;
-    if (width > g_mode_w) width = g_mode_w;
-    for (int cy = 0; cy < g_chroma_rows; cy++) {
-        int y0 = cy * 2 * g_scale, y1 = y0 + 2 * g_scale;
-        if (y1 > g_mode_h) y1 = g_mode_h;
-        int row_changed = 0;
-        for (int y = y0; y < y1 && !row_changed; y++) {
-            const u32a *src = (const u32a *)(g_framebuffer + (size_t)y * g_mode_stride);
-            const u32a *ref = (const u32a *)(g_reference_frame + (size_t)y * g_mode_stride);
-            if (memcmp(src, ref, (size_t)width * 4) == 0)
-                continue;
-            row_changed = rgb_row_changed(src, ref, width, mask);
+    struct evdi_rect full = {0, 0, g_mode_w, g_mode_h};
+    if (!rects) {
+        changed = compare_rect(full, mask, changed_rows);
+    } else {
+        for (int i = 0; i < n; i++)
+            changed |= compare_rect(rects[i], mask, changed_rows);
+
+        /* Conversion also snapshots stale rows in the fill buffer. Check
+           those rows before the snapshot can hide an unreported change. */
+        if (changed) {
+            int rows = 2 * g_scale;
+            for (int cy = 0; cy < g_chroma_rows; cy++) {
+                if (!row_is_dirty(g_dirty_fill, cy) || row_is_dirty(changed_rows, cy))
+                    continue;
+                struct evdi_rect band = {0, cy * rows, g_mode_w, (cy + 1) * rows};
+                compare_rect(band, mask, changed_rows);
+            }
         }
-        if (!row_changed) continue;
-        changed = 1;
-        changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
     }
     if (!changed) return 0;
 
@@ -568,10 +613,10 @@ static int framebuffer_changed(void) {
 
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
    publish it as the latest frame. Called from the event-loop thread. */
-static void publish_frame(void) {
+static void publish_frame(const struct evdi_rect *rects, int n) {
     if (!g_buffers_ready || !g_framebuffer)
         return;
-    if (!framebuffer_changed())
+    if (!framebuffer_changed(rects, n))
         return;  /* writer retains the last frame and its normal idle keepalive */
 
     /* Only the rows this particular buffer is missing. */
@@ -608,7 +653,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
        mode event, so the next frame simply uses the new order. */
     set_pixel_order(mode.pixel_format);
     g_reference_valid = 0;
-    mark_all_dirty();
+    g_frame_check = NEED_FULL_CHECK;
 
     int new_w = mode.width;
     int new_h = mode.height;
@@ -688,8 +733,6 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     free(g_dirty_fill);   g_dirty_fill   = malloc((size_t)g_dirty_bytes);
     free(g_dirty_latest); g_dirty_latest = malloc((size_t)g_dirty_bytes);
     free(g_dirty_write);  g_dirty_write  = malloc((size_t)g_dirty_bytes);
-    if (g_dirty_fill && g_dirty_latest && g_dirty_write)
-        mark_all_dirty();
 
     if (!g_framebuffer || !g_fill || !g_latest || !g_write
             || !g_dirty_fill || !g_dirty_latest || !g_dirty_write) {
@@ -717,7 +760,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_buffers_ready = 1;
     pthread_cond_signal(&g_frame_ready);
     pthread_mutex_unlock(&g_swap_mutex);
-    publish_frame();
+    publish_frame(NULL, 0);
 
     g_have_mode = 1;
     g_update_pending = 0;
@@ -727,29 +770,36 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
 static void grab_now(void) {
     struct evdi_rect rects[64];
-    int num_rects = 64;
+    const int capacity = (int)(sizeof(rects) / sizeof(rects[0]));
+    int num_rects = capacity;
     long long t0 = now_us();
     evdi_grab_pixels(g_handle, rects, &num_rects);
     g_grab_sum_us += now_us() - t0;
     g_grab_n++;
-    if (num_rects <= 0) g_empty_n++;
-    if (num_rects > 0) {
-        g_grab_count++;
-        g_grab_us = now_us();
-        /* Under the swap lock: the writer thread reassigns the mask pointers
-           when it takes a frame, so touching them unlocked would race.
-           If the driver returned more rectangles than we gave it room for,
-           we cannot know what else changed — repaint everything. */
-        if (!g_reference_frame || !g_reference_valid || g_mode_bpp != 4) {
-            pthread_mutex_lock(&g_swap_mutex);
-            if (num_rects >= (int)(sizeof(rects) / sizeof(rects[0])))
-                mark_all_dirty();
-            else
-                mark_damage(rects, num_rects);
-            pthread_mutex_unlock(&g_swap_mutex);
-        }
-        publish_frame();
+    if (num_rects <= 0) {
+        /* libevdi also returns zero if the driver failed during a copy. */
+        g_empty_n++;
+        g_frame_check = NEED_FULL_CHECK;
+        return;
     }
+    g_grab_count++;
+    g_grab_us = now_us();
+    if (g_frame_check != NEED_FULL_CHECK && num_rects < capacity &&
+        use_partial_damage(rects, num_rects)) {
+        publish_frame(rects, num_rects);
+        g_frame_check = g_reference_valid ? CHECKED_PARTIAL : CHECKED_FULL;
+    } else {
+        publish_frame(NULL, 0);
+        g_frame_check = CHECKED_FULL;
+    }
+}
+
+/* The driver can blend the cursor outside the damage list. Check the last
+   buffer once even if the desktop goes still. No extra EVDI grab is needed. */
+static void recheck_partial_frame(void) {
+    if (g_frame_check != CHECKED_PARTIAL) return;
+    publish_frame(NULL, 0);
+    g_frame_check = CHECKED_FULL;
 }
 
 static void on_update_ready(int buffer_to_be_updated, void *user_data) {
@@ -1064,9 +1114,10 @@ static void run_event_loop(evdi_handle handle) {
            desktop (#41). The writer thread keeps the stream alive on its own
            while nothing is grabbed. */
 
-        /* Fallback grab once a second in case no events flow at all */
+        /* Check the cached frame before a fallback grab can overwrite it. */
         if ((now - last_fallback_grab_ms) >= 1000) {
             last_fallback_grab_ms = now;
+            recheck_partial_frame();
             if (!g_update_pending)
                 grab_now();
         }

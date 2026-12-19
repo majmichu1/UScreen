@@ -7,6 +7,8 @@
 #include <sys/resource.h>
 
 static int grabs;
+static const struct evdi_rect *damage;
+static int damage_count;
 
 void evdi_register_buffer(evdi_handle handle, struct evdi_buffer buffer) {
     (void)handle; (void)buffer;
@@ -19,8 +21,21 @@ void evdi_unregister_buffer(evdi_handle handle, int id) {
 void evdi_grab_pixels(evdi_handle handle, struct evdi_rect *rects, int *n) {
     (void)handle;
     grabs++;
+    if (damage) {
+        assert(damage_count <= *n);
+        memcpy(rects, damage, damage_count * sizeof(*rects));
+        *n = damage_count;
+        return;
+    }
     rects[0] = (struct evdi_rect){0, 0, g_mode_w, g_mode_h};
     *n = 1;  /* reproduce full damage even when the pixels are unchanged */
+}
+
+static void grab_damage(const struct evdi_rect *rects, int n) {
+    damage = rects;
+    damage_count = n;
+    grab_now();
+    damage = NULL;
 }
 
 static void mode(int w, int h, unsigned fmt) {
@@ -54,6 +69,86 @@ static void static_damage(void) {
         assert(!g_latest_valid && "identical full damage must stay idle");
     }
     assert(grabs == before + 120); /* every EVDI grab still gets serviced */
+}
+
+static void partial_damage(void) {
+    mode(40, 10, FOURCC('X','R','2','4'));
+    black_frame();
+    const struct evdi_rect rects[] = {{3, 1, 22, 4}, {18, 3, 24, 5}, {39, 9, 40, 10}};
+    g_framebuffer[g_mode_stride + 3 * 4 + 3] ^= 255;
+    grab_damage(rects, 3);
+    assert(!g_latest_valid);
+    g_framebuffer[g_mode_stride + 3 * 4 + g_off_r] = 255;
+    g_framebuffer[3 * g_mode_stride + 21 * 4 + g_off_r] = 255;
+    g_framebuffer[4 * g_mode_stride + 23 * 4 + g_off_r] = 255;
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 255;
+    grab_damage(rects, 3);
+    consume();
+    assert(g_write[43] == 63 && g_write[141] == 63);
+    assert(g_write[183] == 63 && g_write[399] == 63);
+    grab_damage(rects, 3);
+    assert(!g_latest_valid);
+
+    /* A cursor can land just outside the reported damage. */
+    g_framebuffer[g_mode_stride + 22 * 4 + g_off_r] = 255;
+    g_framebuffer[4 * g_mode_stride + 3 * 4 + g_off_r] = 255;
+    grab_damage(rects, 1);
+    assert(!g_latest_valid && "the comparison must stop at x2 and y2");
+    int before = grabs;
+    recheck_partial_frame();
+    consume();
+    assert(g_write[62] == 63 && g_write[163] == 63);
+    recheck_partial_frame();
+    assert(!g_latest_valid && grabs == before);
+
+    /* The next conversion must not hide a change to an older dirty row
+       when it updates the reference. Rotate all three buffers. */
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 0;
+    grab_damage(&rects[2], 1);
+    consume();
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 255;
+    for (int i = 0; i < 4; i++) {
+        g_framebuffer[g_mode_stride + 3 * 4 + g_off_r] ^= 255;
+        grab_damage(rects, 1);
+        consume();
+        assert(g_write[399] == 63);
+    }
+}
+
+static void damage_fallbacks(void) {
+    const struct evdi_rect small = {0, 0, 1, 1};
+    mode(8, 8, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, g_fb_size);
+    grab_damage(&small, 1);
+    consume();
+    assert(g_write[63] == 16);
+    const struct evdi_rect invalid[] = {
+        {-1, 0, 1, 1}, {1, 1, 1, 2}, {0, 3, 1, 2}, {0, 0, 9, 1}, {0, 0, 1, 9},
+    };
+    unsigned char *red = g_framebuffer + 7 * g_mode_stride + 7 * 4 + g_off_r;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        const struct evdi_rect pair[] = {small, invalid[i]};
+        *red ^= 255;
+        grab_damage(pair, 2);
+        consume();
+        assert(g_write[63] == (*red ? 63 : 16));
+        grab_damage(pair, 2);
+        assert(!g_latest_valid);
+    }
+    *red ^= 255;
+    grab_damage(&small, 0);
+    assert(!g_latest_valid);
+    grab_damage(&small, 1);
+    consume();
+    assert(g_write[63] == 16);
+    mode(10, 8, FOURCC('X','R','2','4'));
+    black_frame();
+    struct evdi_rect saturated[64];
+    for (int i = 0; i < 64; i++) saturated[i] = small;
+    g_framebuffer[7 * g_mode_stride + 9 * 4 + g_off_r] = 255;
+    grab_damage(saturated, 64);
+    consume();
+    assert(g_write[79] == 63);
 }
 
 static void padding_and_unused_channel(void) {
@@ -152,7 +247,8 @@ static void scaled_pixels(void) {
     consume();
     black_frame();
     g_framebuffer[7 * g_mode_stride + 7 * 4 + g_off_r] = 255;
-    grab_now();
+    const struct evdi_rect last = {7, 7, 8, 8};
+    grab_damage(&last, 1);
     consume();
     assert(g_write[15] == 28); /* one red source pixel in a 2x2 black block */
     grab_now();
@@ -322,6 +418,8 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || strcmp(argv[1], "writer") != 0) {
         static_damage();
+        partial_damage();
+        damage_fallbacks();
         padding_and_unused_channel();
         comparison_boundaries();
         buffer_rotation_and_mode();
