@@ -25,7 +25,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tokio::signal;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 #[derive(Parser)]
@@ -335,12 +335,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         card_rx,
     );
 
-    // Deliberately shallow. This ring is pure latency when it fills: 256 frames
-    // is four seconds of backlog at 60 fps, and a client that fell behind would
-    // dutifully receive all of it instead of skipping to something current.
-    // At 8, `RecvError::Lagged` fires early and the skip-to-newest-IDR path in
-    // the stream server actually gets a chance to run.
-    let (video_tx, _) = broadcast::channel(8);
+    let (video_tx, video_rx) = stream::video_channel();
 
     // The tablet is a touchscreen as far as the desktop is concerned, so the
     // virtual keyboard would pop up over the screen being used as a monitor.
@@ -390,7 +385,6 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         info!("  screen with the pen. No virtual display, no encoding.");
     }
 
-    let video_tx_cap = video_tx.clone();
     let settings_rx_cap = settings_rx.clone();
     let cap_handle = tokio::spawn(async move {
         // Started in both modes. In pen-only the gate below holds the virtual
@@ -398,14 +392,13 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         // ready — which is what lets a switch back to second-screen mode show
         // a picture immediately instead of rebuilding the pipeline first.
         if let Err(e) = capture_mgr
-            .stream_frames(video_tx_cap, settings_rx_cap, gate_rx, shutdown_rx)
+            .stream_frames(video_tx, settings_rx_cap, gate_rx, shutdown_rx)
             .await
         {
             error!("Capture manager failed: {}", e);
         }
     });
 
-    let video_rx = video_tx.subscribe();
     let stream_handle = tokio::spawn(async move {
         if let Err(e) = stream_srv.run(video_rx).await {
             error!("Stream server failed: {}", e);
@@ -849,8 +842,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
             }
         }
     }));
-    let (video_tx, _) = broadcast::channel(8);
-    let video_rx = video_tx.subscribe();
+    let (video_tx, video_rx) = stream::video_channel();
     // Either the whole daemon stopping or this session being torn down
     // must wind the capture pipeline down cleanly.
     let mut daemon_stop = t.shutdown_rx.clone();
