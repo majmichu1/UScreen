@@ -11,7 +11,10 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <stdint.h>
 /* Only the public client API. The headers are upstream libevdi 1.15's, kept
    in sync with the library: the previous copies predated the
@@ -21,7 +24,7 @@
 
 static evdi_handle g_handle = EVDI_INVALID_HANDLE;
 static int g_device_index = -1;
-static volatile int g_running = 1;
+static _Atomic int g_running = 1;
 
 static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
@@ -59,7 +62,7 @@ static pthread_mutex_t g_swap_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_frame_ready;
 static unsigned char *g_fill = NULL;
 static unsigned char *g_latest = NULL;
-static unsigned char *g_write = NULL;
+static unsigned char *g_write = NULL;  /* NULL while the writer owns the mapping */
 static volatile int g_latest_valid = 0;
 
 /* Per-buffer "which chroma rows are out of date in THIS buffer", one bit per
@@ -119,7 +122,7 @@ static int cmp_int(const void *a, const void *b) {
 }
 
 static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
-static volatile int g_mode_generation = 0; /* bumped on every mode change */
+static _Atomic int g_mode_generation = 0; /* bumped on every mode change */
 static volatile long long g_grab_count = 0;
 
 /* Where the capture cycle spends its time, printed with the 5s stats. The
@@ -640,6 +643,19 @@ static void publish_frame(const struct evdi_rect *rects, int n) {
 
 static int g_buffer_registered = 0;
 
+/* The FIFO can still hold references to these pages after a disconnect.
+   Unmapping drops our reference without writing to the queued data. */
+static unsigned char *alloc_frame(size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void release_frames(void) {
+    if (g_fill) munmap(g_fill, g_packed_size);
+    if (g_latest) munmap(g_latest, g_packed_size);
+    if (g_write) munmap(g_write, g_packed_size);
+}
+
 static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     (void)user_data;
     fprintf(stderr, "[evdi-helper] Mode: %dx%d@%dHz %dbpp fmt=0x%x\n",
@@ -722,10 +738,11 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     if (g_out_h < 2) g_out_h = 2;
 
     /* Packed buffers hold NV12 (Y plane + half-size interleaved CbCr). */
+    release_frames();
     g_packed_size = g_out_w * g_out_h * 3 / 2;
-    free(g_fill);   g_fill = malloc(g_packed_size);
-    free(g_latest); g_latest = malloc(g_packed_size);
-    free(g_write);  g_write = malloc(g_packed_size);
+    g_fill = alloc_frame(g_packed_size);
+    g_latest = alloc_frame(g_packed_size);
+    g_write = alloc_frame(g_packed_size);
 
     /* Fresh buffers hold nothing, so every row is stale in all of them. */
     g_chroma_rows = g_out_h / 2;
@@ -858,6 +875,60 @@ static int try_open_fifo(void) {
     return fd;
 }
 
+enum frame_pages { REUSABLE, IN_FIFO, RETIRE };
+
+/* Both encoders use read(). The FIFO must drain before capture can
+   overwrite a frame sent by vmsplice. POLLOUT only means there is room. */
+static enum frame_pages wait_for_reader(int fd, int generation) {
+    long long deadline = now_ms() + 250;
+    while (g_running && generation == g_mode_generation) {
+        int unread;
+        if (ioctl(fd, FIONREAD, &unread) < 0) break;
+        if (!unread) return REUSABLE;
+        if (now_ms() >= deadline) break;
+        struct pollfd pfd = { .fd = fd };
+        int ready = poll(&pfd, 1, 1);
+        if (ready > 0 || (ready < 0 && errno != EINTR)) break;
+    }
+    return RETIRE;
+}
+
+static bool send_frame(int fd, unsigned char *frame, size_t size, int generation,
+                       bool *use_vmsplice, enum frame_pages *pages) {
+    size_t offset = 0;
+    /* Drop an obsolete frame only before its first byte. A reader that
+       stays connected across a mode change still needs the whole frame. */
+    while (offset < size && g_running && (offset || generation == g_mode_generation)) {
+        ssize_t n;
+        if (*use_vmsplice && size > PIPE_BUF) {
+            struct iovec part = { .iov_base = frame + offset, .iov_len = size - offset };
+            n = vmsplice(fd, &part, 1, SPLICE_F_NONBLOCK);
+            if (n > 0 && *pages == REUSABLE) *pages = IN_FIFO;
+            if (n < 0 && errno != EAGAIN && errno != EINTR && errno != EPIPE) {
+                /* Keep the offset if a later chunk needs the copy path. */
+                *use_vmsplice = false;
+                continue;
+            }
+        } else {
+            n = write(fd, frame + offset, size - offset);
+        }
+        if (n > 0) {
+            offset += (size_t)n;
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN) return false;
+
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int ready = poll(&pfd, 1, 250);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready == 0 && !offset) return false;
+        if (ready < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+    }
+    return offset == size;
+}
+
 /* Writer thread: sends the most recent frame, woken by the grabber rather than
    by a timer, and rate-limited so it never exceeds the target fps.
 
@@ -868,8 +939,7 @@ static int try_open_fifo(void) {
    frame goes out as soon as it exists, and the minimum-interval check below
    still caps the rate.
 
-   FIFO writes run outside the swap lock, and the FIFO is reopened
-   automatically when the encoder restarts. */
+   The writer reopens the FIFO when the encoder restarts. */
 static void *writer_thread(void *arg) {
     (void)arg;
     const long period_ns = 1000000000L / (g_fps > 0 ? g_fps : 60);
@@ -877,6 +947,8 @@ static void *writer_thread(void *arg) {
     clock_gettime(CLOCK_MONOTONIC, &next_allowed);
     int have_frame = 0;
     int frame_generation = -1;
+    bool use_vmsplice = true;
+    enum frame_pages pages = REUSABLE;
 
     while (g_running) {
         if (g_capture_fifo_fd < 0) {
@@ -922,9 +994,30 @@ static void *writer_thread(void *arg) {
             /* Buffers were reallocated; previous g_write content is gone */
             frame_generation = g_mode_generation;
             have_frame = 0;
+            pages = REUSABLE;
         }
         int fresh = 0;
         if (g_latest_valid) {
+            /* Keepalives can reuse the same immutable frame. Wait only
+               when swapping it back into the conversion pool. */
+            if (pages == IN_FIFO) {
+                pthread_mutex_unlock(&g_swap_mutex);
+                pages = wait_for_reader(g_capture_fifo_fd, frame_generation);
+                continue;
+            }
+            if (pages == RETIRE) {
+                unsigned char *replacement = alloc_frame(g_packed_size);
+                if (!replacement) {
+                    pthread_mutex_unlock(&g_swap_mutex);
+                    fprintf(stderr, "[evdi-helper] Failed to replace queued frame\n");
+                    g_running = 0;
+                    break;
+                }
+                munmap(g_write, g_packed_size);
+                g_write = replacement;
+                memset(g_dirty_write, 0xff, (size_t)g_dirty_bytes);
+                pages = REUSABLE;
+            }
             unsigned char *tmp = g_write;
             g_write = g_latest;
             g_latest = tmp;
@@ -936,21 +1029,18 @@ static void *writer_thread(void *arg) {
             have_frame = 1;
             fresh = 1;
         }
-        /* Nothing changed on screen: don't re-send the identical frame.
-           A motionless desktop was still pushing 60 full NV12 frames a second
-           through the FIFO — 8.2MB each, roughly half a gigabyte per second of
-           pure memory traffic, plus an encode for every one of them, all to
-           transmit no new information. The occasional keepalive keeps the
-           encoder and the client's read timeout alive. */
         long long now_ms_write = now_ms();
-        if (!have_frame || (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS)) {
+        if (!have_frame || (!fresh && now_ms_write - g_last_write_ms < IDLE_KEEPALIVE_MS)) {
             pthread_mutex_unlock(&g_swap_mutex);
             continue;
         }
         g_last_write_ms = now_ms_write;
-        int size = g_packed_size;
+
+        /* A mode change can replace the other buffers during this write.
+           Keep this mapping until the last system call returns. */
+        size_t size = g_packed_size;
         unsigned char *frame = g_write;
-        g_write = NULL;  /* Owned by this write, even if the mode changes. */
+        g_write = NULL;
         pthread_mutex_unlock(&g_swap_mutex);
 
         /* Rate limit against an absolute schedule, never against "now".
@@ -976,42 +1066,22 @@ static void *writer_thread(void *arg) {
             next_allowed.tv_sec += 1;
         }
 
-        /* Finish a partial raw frame before starting another. The timed
-           poll and nonblocking write keep shutdown bounded if a reader stalls. */
-        const unsigned char *ptr = frame;
-        size_t remaining = (size_t)size;
-        while (remaining > 0 && g_running) {
-            struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-            int pr = poll(&wfd, 1, 250);
-            /* A reader that stays open still expects the rest of a partial frame. */
-            if ((pr < 0 && errno == EINTR) || (pr == 0 && remaining < (size_t)size))
-                continue;
-            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
-                close(g_capture_fifo_fd);
-                g_capture_fifo_fd = -1;
-                break;
-            }
-            ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
-            if (written <= 0) {
-                if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-                fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
-                close(g_capture_fifo_fd);
-                g_capture_fifo_fd = -1;
-                break;
-            }
-            ptr += written;
-            remaining -= (size_t)written;
+        bool sent = send_frame(g_capture_fifo_fd, frame, size, frame_generation,
+                               &use_vmsplice, &pages);
+        if (!sent) {
+            if (pages == IN_FIFO) pages = RETIRE;
+            close(g_capture_fifo_fd);
+            g_capture_fifo_fd = -1;
         }
         pthread_mutex_lock(&g_swap_mutex);
         if (frame_generation == g_mode_generation)
             g_write = frame;
         else
-            free(frame);
+            munmap(frame, size);
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */
-        if (fresh && remaining == 0 && g_write_grab_us > 0
+        if (fresh && sent && frame_generation == g_mode_generation && g_write_grab_us > 0
                 && g_lat_count < LAT_SAMPLES) {
             long long d = now_us() - g_write_grab_us;
             if (d >= 0 && d < 1000000)
@@ -1360,9 +1430,7 @@ int main(int argc, char *argv[]) {
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
     free(g_reference_frame);
-    free(g_fill);
-    free(g_latest);
-    free(g_write);
+    release_frames();
     free(g_dirty_fill);
     free(g_dirty_latest);
     free(g_dirty_write);
