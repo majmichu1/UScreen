@@ -89,6 +89,20 @@ pub async fn ensure_vaapi_device(configured: &str) {
         .await;
 }
 
+pub fn vaapi_cqp_options(encoder: &str, quality: u32) -> Vec<(&'static str, String)> {
+    let mut options = vec![("rc_mode", "CQP".into()), ("qp", quality.to_string())];
+    if encoder == "hevc_vaapi" {
+        // Large I-frames delay presentation. Larger offsets shift the burst
+        // to the next frame as the encoder restores detail.
+        let offset = 21_u32.saturating_sub(quality).min(3);
+        if offset > 0 {
+            options.push(("i_qfactor", "1".into()));
+            options.push(("i_qoffset", offset.to_string()));
+        }
+    }
+    options
+}
+
 /// Extra ffmpeg arguments an encoder needs before it will accept a frame.
 fn setup_args(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Vec<String> {
     match encoder {
@@ -267,6 +281,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn hevc_vaapi_limits_the_i_frame_offset_and_preserves_the_base_qp() {
+        for (qp, offset) in [(12, "3"), (18, "3"), (19, "2"), (20, "1")] {
+            assert_eq!(
+                vaapi_cqp_options("hevc_vaapi", qp),
+                [
+                    ("rc_mode", "CQP".into()),
+                    ("qp", qp.to_string()),
+                    ("i_qfactor", "1".into()),
+                    ("i_qoffset", offset.into()),
+                ]
+            );
+        }
+        for (encoder, qp) in [("hevc_vaapi", 21), ("hevc_vaapi", 32), ("h264_vaapi", 18)] {
+            assert_eq!(
+                vaapi_cqp_options(encoder, qp),
+                [("rc_mode", "CQP".into()), ("qp", qp.to_string())]
+            );
+        }
+    }
 
     #[test]
     fn skips_nvidia_and_keeps_node_order() {

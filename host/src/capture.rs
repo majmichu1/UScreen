@@ -955,13 +955,10 @@ impl CaptureManager {
                 ]);
             }
         } else if encoder.ends_with("_vaapi") {
-            // Constant quality, for the same reason as NVENC above: a static
-            // desktop should cost nothing, and the bitrate is only a ceiling.
+            for (key, value) in crate::encoders::vaapi_cqp_options(&encoder, self.config.quality) {
+                encoder_args.extend([format!("-{key}"), value]);
+            }
             encoder_args.extend_from_slice(&[
-                "-rc_mode".into(),
-                "CQP".into(),
-                "-qp".into(),
-                self.config.quality.to_string(),
                 "-maxrate".into(),
                 format!("{}k", bitrate),
                 "-bf".into(),
