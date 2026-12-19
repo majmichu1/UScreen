@@ -16,10 +16,7 @@ pub use tablet_limit::TabletLimit;
 pub const MAX_BITRATE_KBPS: u32 = 60_000;
 pub const MIN_BITRATE_KBPS: u32 = 1_000;
 
-/// The generated EDID caps the virtual mode at 90 Hz (EDID 1.4 stores the pixel
-/// clock in 16 bits, and 2960x1848@120 overflows it), so anything above 90
-/// would only ever produce duplicate frames.
-pub const MAX_FPS: u32 = 90;
+pub const MAX_FPS: u32 = 120;
 pub const MIN_FPS: u32 = 10;
 
 /// Constant-quality target for the encoder (lower = sharper, more bits).
@@ -264,6 +261,9 @@ impl FileConfig {
             tracing::warn!("fps {} out of range — clamped to {}", self.fps, fps);
             self.fps = fps;
         }
+        for profile in self.tablets.values_mut() {
+            profile.fps = profile.fps.map(|f| f.clamp(MIN_FPS, MAX_FPS));
+        }
 
         self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
         self.stream_scale = self.stream_scale.clamp(1, 4);
@@ -315,5 +315,21 @@ impl FileConfig {
         std::fs::write(&tmp, text).context("write config file")?;
         std::fs::rename(&tmp, &path).context("replace config file")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_and_tablet_profiles_support_up_to_120_fps() {
+        for (requested, expected) in [(60, 60), (90, 90), (120, 120), (144, 120)] {
+            let mut cfg = FileConfig { fps: requested, ..FileConfig::default() };
+            cfg.tablets.entry("test".into()).or_default().fps = Some(requested);
+            cfg.sanitize();
+            assert_eq!(cfg.fps, expected);
+            assert_eq!(cfg.tablets["test"].fps, Some(expected));
+        }
     }
 }

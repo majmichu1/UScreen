@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tracing::{error, info, warn};
 
 const PACKET_TYPE_CONFIG: u8 = 0;
@@ -14,6 +14,52 @@ const PACKET_TYPE_FRAME: u8 = 1;
 /// If more than this many frames are queued for a client, skip ahead to the
 /// most recent IDR instead of letting latency accumulate.
 const MAX_BACKLOG: usize = 2;
+
+/// Keep the encoded queue short. When FFmpeg stalls on its output pipe,
+/// the helper can replace unsent raw frames without breaking the GOP.
+#[derive(Clone)]
+pub struct VideoSender {
+    pub packets: broadcast::Sender<VideoPacket>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    drained: Arc<Notify>,
+}
+
+#[derive(Clone)]
+pub struct VideoSubscriptions {
+    tx: broadcast::WeakSender<VideoPacket>,
+    drained: Arc<Notify>,
+}
+
+pub fn video_channel() -> (VideoSender, VideoSubscriptions) {
+    let (tx, _) = broadcast::channel(8);
+    let subscriptions = VideoSubscriptions {
+        tx: tx.downgrade(),
+        drained: Arc::new(Notify::new()),
+    };
+    let sender = VideoSender {
+        packets: tx,
+        #[cfg(not(feature = "inproc-encoder"))]
+        drained: subscriptions.drained.clone(),
+    };
+    (sender, subscriptions)
+}
+
+impl VideoSender {
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub async fn wait_for_room(&self) {
+        // A slow client must not pace another client. A disconnected or
+        // blocked reader must not stop the encoder indefinitely either.
+        let full = || self.packets.receiver_count() == 1 && self.packets.len() >= MAX_BACKLOG;
+        if full() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+                while full() {
+                    self.drained.notified().await;
+                }
+            })
+            .await;
+        }
+    }
+}
 
 /// Kernel send-buffer cap, in bytes. Roughly a couple of frames' worth at the
 /// rates this streams at — enough to absorb scheduling jitter, too small to
@@ -39,9 +85,7 @@ pub struct StreamServer {
     config: StreamConfig,
     running: Arc<AtomicBool>,
     codec_config: Arc<Mutex<Option<Bytes>>>,
-    /// Raised when a client attaches so the encoder makes the next frame a
-    /// keyframe. Without it a client joining an idle screen waits for the
-    /// scheduled one, which on a mostly-static desktop can be seconds of black.
+    /// Ask the in-process encoder for a keyframe on join or packet loss.
     idr_wanted: Arc<AtomicBool>,
 }
 
@@ -59,7 +103,7 @@ impl StreamServer {
         }
     }
 
-    pub async fn run(&self, video_rx: broadcast::Receiver<VideoPacket>) -> Result<()> {
+    pub async fn run(&self, video: VideoSubscriptions) -> Result<()> {
         self.running.store(true, Ordering::SeqCst);
 
         // Loopback only. The tablet reaches us through `adb reverse`, where the
@@ -92,12 +136,12 @@ impl StreamServer {
             };
 
             info!("Client connected: {}", peer);
-            let rx = video_rx.resubscribe();
+            let video = video.clone();
             let cc = self.codec_config.clone();
             let token = self.config.token.clone();
             let idr_wanted = self.idr_wanted.clone();
             tokio::spawn(async move {
-                if let Err(e) = Self::handle_client(socket, rx, cc, token, idr_wanted).await {
+                if let Err(e) = Self::handle_client(socket, video, cc, token, idr_wanted).await {
                     warn!("Client {} disconnected: {}", peer, e);
                 }
                 info!("Client {} session ended", peer);
@@ -109,7 +153,7 @@ impl StreamServer {
 
     async fn handle_client(
         mut socket: TcpStream,
-        mut rx: broadcast::Receiver<VideoPacket>,
+        video: VideoSubscriptions,
         codec_config: Arc<Mutex<Option<Bytes>>>,
         token: Option<String>,
         idr_wanted: Arc<AtomicBool>,
@@ -134,6 +178,11 @@ impl StreamServer {
                 return Ok(());
             }
         }
+
+        // Only authenticated readers count towards encoder backpressure.
+        let Some(mut rx) = video.tx.upgrade().map(|tx| tx.subscribe()) else {
+            return Ok(());
+        };
 
         // Ask for a keyframe now rather than letting this client stare at
         // nothing until the next scheduled one. Only after it has
@@ -176,13 +225,13 @@ impl StreamServer {
         // New clients can only start decoding at an IDR
         let mut wait_for_idr = true;
         let mut dropped: u64 = 0;
+        let mut lagged = 0;
 
         loop {
             let first = match rx.recv().await {
                 Ok(d) => d,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Client lagged {} frames, resuming at next IDR", n);
-                    wait_for_idr = true;
+                    lagged += n;
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -195,11 +244,20 @@ impl StreamServer {
                 match rx.try_recv() {
                     Ok(p) => batch.push(p),
                     Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        warn!("Client lagged {} frames, resuming at next IDR", n);
-                        wait_for_idr = true;
+                        lagged += n;
                         batch.clear();
                     }
                     Err(_) => break,
+                }
+            }
+
+            video.drained.notify_one();
+            if lagged > 0 {
+                warn!("Client lagged {} frames, resuming at next IDR", lagged);
+                lagged = 0;
+                wait_for_idr = true;
+                if !batch.iter().any(|p| p.is_idr) {
+                    idr_wanted.store(true, Ordering::Relaxed);
                 }
             }
 
@@ -296,5 +354,125 @@ impl StreamServer {
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    fn send(sender: &VideoSender, seq: u32, is_idr: bool) {
+        let packet = VideoPacket {
+            seq,
+            is_idr,
+            data: Bytes::from_static(b"image"),
+        };
+        assert!(sender.packets.send(packet).is_ok());
+    }
+
+    async fn sockets() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test]
+    async fn pace_only_one_reader_and_bound_the_wait() {
+        let (sender, subscriptions) = video_channel();
+        assert_eq!(sender.packets.receiver_count(), 0);
+        let mut reader = sender.packets.subscribe();
+        send(&sender, 0, true);
+        assert!(futures_util::poll!(std::pin::pin!(sender.wait_for_room())).is_ready());
+        send(&sender, 1, false);
+        let wait = sender.wait_for_room();
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert_eq!(reader.recv().await.unwrap().seq, 0);
+        subscriptions.drained.notify_one();
+        assert!(futures_util::poll!(&mut wait).is_ready());
+
+        let other = sender.packets.subscribe();
+        send(&sender, 2, false);
+        assert!(futures_util::poll!(std::pin::pin!(sender.wait_for_room())).is_ready());
+        drop(other);
+        timeout(Duration::from_secs(1), sender.wait_for_room())
+            .await
+            .unwrap();
+        assert_eq!(reader.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_auth_does_not_subscribe_or_request_a_keyframe() {
+        let (sender, video) = video_channel();
+        let (server, mut client) = sockets().await;
+        let request = Arc::new(AtomicBool::new(false));
+        let session = StreamServer::handle_client(
+            server,
+            video,
+            Arc::new(Mutex::new(None)),
+            Some("a".repeat(64)),
+            request.clone(),
+        );
+        tokio::pin!(session);
+        assert!(futures_util::poll!(&mut session).is_pending());
+        assert_eq!(sender.packets.receiver_count(), 0);
+        client.write_all(&[b'b'; 64]).await.unwrap();
+        timeout(Duration::from_secs(1), session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!request.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn overflow_resumes_only_at_a_keyframe() {
+        for queued_idr in [false, true] {
+            let (sender, video) = video_channel();
+            let (server, mut client) = sockets().await;
+            let request = Arc::new(AtomicBool::new(false));
+            let config = Arc::new(Mutex::new(Some(Bytes::from_static(b"cfg"))));
+            let session = tokio::spawn(StreamServer::handle_client(
+                server,
+                video,
+                config,
+                None,
+                request.clone(),
+            ));
+            timeout(Duration::from_secs(2), async {
+                let mut header = [0; 8];
+                client.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header, b"\0\0\0\x04\0cfg");
+                assert!(request.swap(false, Ordering::SeqCst));
+                send(&sender, 0, true);
+                let mut frame = [0; 14];
+                client.read_exact(&mut frame).await.unwrap();
+                assert_eq!(&frame, b"\0\0\0\x0a\x01\0\0\0\0image");
+
+                // Fill the ring without yielding to the client task.
+                for seq in 1..=10 {
+                    send(&sender, seq, queued_idr && seq == 10);
+                }
+                while !sender.packets.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(request.load(Ordering::SeqCst), !queued_idr);
+                if !queued_idr {
+                    send(&sender, 11, true);
+                }
+                drop(sender);
+                client.read_exact(&mut frame).await.unwrap();
+                assert_eq!(frame[8], if queued_idr { 10 } else { 11 });
+                assert_eq!(&frame[9..], b"image");
+                session.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 }

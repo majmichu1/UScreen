@@ -99,8 +99,9 @@ impl Encoder {
             opts.set("cq", &quality.to_string());
             opts.set("bufsize", &bufsize);
         } else if name.contains("vaapi") {
-            opts.set("rc_mode", "CQP");
-            opts.set("qp", &quality.to_string());
+            for (key, value) in crate::encoders::vaapi_cqp_options(name, quality) {
+                opts.set(key, &value);
+            }
             opts.set("async_depth", "1");
         } else {
             opts.set("preset", "ultrafast");
