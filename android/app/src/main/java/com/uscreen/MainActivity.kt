@@ -876,7 +876,7 @@ private fun ConnectionScreen() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsSheet(
     prefs: Prefs?,
@@ -1080,10 +1080,8 @@ private fun SettingsSheet(
 
             Text("Frame rate", fontSize = 14.sp, color = Color(0xFFB0B0C0))
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // 120 is not offered: the generated EDID caps the virtual mode
-                // at 90 Hz, so anything above would be duplicate frames.
-                listOf(30, 60, 90).forEach { f ->
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(30, 60, 90, 120).forEach { f ->
                     FilterChip(
                         selected = fpsChoice == f,
                         onClick = { fpsChoice = f },

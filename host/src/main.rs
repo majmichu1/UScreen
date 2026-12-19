@@ -237,6 +237,11 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         encoders::ensure_vaapi_device(&file_cfg.vaapi_device).await;
     }
     let fps = cli.fps.unwrap_or(file_cfg.fps);
+    let fps = if cli.edid.is_some() {
+        fps
+    } else {
+        fps.clamp(config::MIN_FPS, config::MAX_FPS)
+    };
     let bitrate = cli.bitrate.unwrap_or(file_cfg.bitrate);
     let width = cli.width.unwrap_or(file_cfg.width);
     let height = cli.height.unwrap_or(file_cfg.height);
