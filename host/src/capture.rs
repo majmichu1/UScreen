@@ -660,17 +660,12 @@ impl CaptureManager {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        // EDID 1.4 pixel-clock field is 16-bit (max 655 MHz).
-        // 2960×1848 @120 Hz needs ~706 MHz which overflows.
-        // Cap the EDID at 90 Hz so KDE can render at 90 fps; the helper
-        // captures at the configured fps independently via clock_nanosleep.
-        let edid_fps = self.config.fps.min(90);
         let edid_path = match &self.config.edid_path {
             Some(p) => p.clone(),
             None => crate::edid::ensure_edid_sized(
                 self.config.width,
                 self.config.height,
-                edid_fps,
+                self.config.fps,
                 self.config.width_mm,
                 self.config.height_mm,
                 self.config.instance,
