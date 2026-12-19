@@ -306,6 +306,47 @@ static void vectorized_colour_blocks(void) {
     g_scale = 1;
 }
 
+/* The native path must match the scalar equations even when adjacent
+   pixels have different colours and the last block ends at the row edge. */
+static void native_conversion_parity(void) {
+    const unsigned formats[] = {FOURCC('X','R','2','4'), FOURCC('X','B','2','4'),
+                                FOURCC('R','X','2','4'), FOURCC('B','X','2','4')};
+    const int widths[] = {16, 32, 46, 48, 2960};
+    uint32_t seed = 73;
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        for (size_t n = 0; n < sizeof(widths) / sizeof(widths[0]); n++) {
+            int w = widths[n];
+            mode(w, 34, formats[f]);
+            consume();
+            for (int i = 0; i < g_fb_size; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                g_framebuffer[i] = (unsigned char)(seed >> 24);
+            }
+            memset(g_framebuffer, 255, 16 * 4);
+            memset(g_framebuffer + g_mode_stride, 0, 16 * 4);
+            unsigned char *expected = malloc(g_packed_size);
+            assert(expected && g_reference_frame);
+            for (int cy = 0; cy < g_chroma_rows; cy++) {
+                unsigned char *row = g_framebuffer + cy * 2 * g_mode_stride;
+                unsigned char *y = expected + cy * 2 * w;
+                convert_rows(row, row + g_mode_stride, y, y + w,
+                             expected + (g_out_h + cy) * w, w,
+                             g_off_r, g_off_g, g_off_b, NULL, NULL);
+            }
+            grab_now();
+            consume();
+            assert(!memcmp(expected, g_write, g_packed_size));
+            for (int y = 0; y < g_mode_h; y++) {
+                size_t offset = (size_t)y * g_mode_stride;
+                assert(!memcmp(g_reference_frame + offset, g_framebuffer + offset, 4 * w));
+            }
+            grab_now();
+            assert(!g_latest_valid);
+            free(expected);
+        }
+    }
+}
+
 static long writer_sleeps;
 
 static void *measured_writer(void *arg) {
@@ -510,6 +551,7 @@ int main(int argc, char **argv) {
         scaled_pixels();
         lagging_writer();
         vectorized_colour_blocks();
+        native_conversion_parity();
     }
     fifo_backpressure();
     fifo_keepalive();

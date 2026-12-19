@@ -21,6 +21,9 @@
    ddcci_data_handler member of evdi_event_context, so a struct one pointer
    too short was being handed to a library that reads that member. */
 #include "evdi_lib.h"
+#if defined(__x86_64__)
+#include "evdi_nv12_avx2.h"
+#endif
 
 static evdi_handle g_handle = EVDI_INVALID_HANDLE;
 static int g_device_index = -1;
@@ -391,6 +394,12 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
 static inline void convert_strip(const conv_job_t *j) {
     const int w = j->w, stride = j->stride;
     const int or_ = g_off_r, og = g_off_g, ob = g_off_b;
+#if defined(__x86_64__)
+    /* Each block writes one cache line per reference row. */
+    const bool use_avx2 = g_reference_frame && g_mode_bpp == 4 && w % 16 == 0 &&
+        (uintptr_t)g_reference_frame % 64 == 0 && stride % 64 == 0 &&
+        __builtin_cpu_supports("avx2");
+#endif
     for (int cy = j->cy0; cy < j->cy1; cy++) {
         if (!row_is_dirty(j->dirty, cy))
             continue;
@@ -403,8 +412,18 @@ static inline void convert_strip(const conv_job_t *j) {
         unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
+#if defined(__x86_64__)
+        if (use_avx2) {
+            convert_rows_avx2(row0, row1, yo0, yo1, uv, w, or_, og, ob, ref0, ref1);
+            continue;
+        }
+#endif
         convert_rows(row0, row1, yo0, yo1, uv, w, or_, og, ob, ref0, ref1);
     }
+#if defined(__x86_64__)
+    /* Finish streaming stores before this worker signals completion. */
+    if (use_avx2) _mm_sfence();
+#endif
 }
 
 #define MAX_CONV_THREADS 8
@@ -709,7 +728,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     free(g_framebuffer);
     free(g_reference_frame);
-    g_reference_frame = malloc((size_t)g_fb_size);
+    g_reference_frame = aligned_alloc(64, (size_t)g_fb_size);
     /* The kernel copies the damaged part of the scanout buffer into this
        on every grab — the whole 22 MB when the compositor reports full
        damage, which KWin does for this output. That copy is a large share
