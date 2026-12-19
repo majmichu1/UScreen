@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
@@ -277,10 +277,7 @@ pub struct CaptureManager {
     /// needs to address this tablet's output (the input mapping does).
     card_tx: watch::Sender<Option<u32>>,
     latency: crate::latency::LatencyTracker,
-    /// Set by the stream server when a client attaches. The in-process encoder
-    /// turns the next frame into a keyframe, so a client joining an idle screen
-    /// gets a picture immediately instead of waiting for the scheduled one.
-    /// The CLI encoder has no way to honour this.
+    /// The FFmpeg CLI follows its own keyframe schedule.
     #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -325,8 +322,6 @@ impl CaptureManager {
         self.latency.clone()
     }
 
-    /// Shared with the stream server so a connecting client can ask for a
-    /// keyframe rather than waiting for one.
     #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     pub fn idr_request_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.idr_wanted.clone()
@@ -832,8 +827,7 @@ impl CaptureManager {
         if self.config.ten_bit && !ten_bit {
             warn!("10-bit was asked for but {} is 8-bit only — ignoring", encoder);
         }
-        // Keyframe every second: enough for fast client joins without
-        // burning the whole bitrate budget on IDR frames.
+        // On an idle desktop, a GOP can last longer than one second.
         let gop = fps.max(1);
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
@@ -1031,7 +1025,7 @@ impl CaptureManager {
 
     pub async fn stream_frames(
         &mut self,
-        tx: broadcast::Sender<VideoPacket>,
+        tx: crate::stream::VideoSender,
         mut settings_rx: watch::Receiver<EncoderSettings>,
         mut display_rx: watch::Receiver<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -1237,16 +1231,16 @@ impl CaptureManager {
                         );
                     }
                     let (tx2, cc, idr, stopc, lat) = (
-                        tx.clone(),
+                        tx.packets.clone(),
                         self.codec_config.clone(),
                         self.idr_wanted.clone(),
                         stop_encode.clone(),
                         self.latency.clone(),
                     );
+                    let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo_path_for(self.config.instance), &name, w, h, fps, bitrate, quality, tx2, cc, idr, stopc,
-                            lat,
+                            &fifo, &name, w, h, fps, bitrate, quality, tx2, cc, idr, stopc, lat,
                         )
                     })
                 }
@@ -1436,7 +1430,7 @@ impl CaptureManager {
     #[cfg(not(feature = "inproc-encoder"))]
     async fn read_loop(
         mut stdout: impl tokio::io::AsyncRead + Unpin,
-        tx: broadcast::Sender<VideoPacket>,
+        tx: crate::stream::VideoSender,
         codec_config: Arc<Mutex<Option<Bytes>>>,
         latency: crate::latency::LatencyTracker,
         codec: Codec,
@@ -1482,9 +1476,10 @@ impl CaptureManager {
 
             for data in access_units {
                 frames += 1;
-                if tx.receiver_count() > 0 {
+                if tx.packets.receiver_count() > 0 {
                     latency.on_encoded(data.seq);
-                    let _ = tx.send(data);
+                    let _ = tx.packets.send(data);
+                    tx.wait_for_room().await;
                 }
             }
             latency.maybe_report();
