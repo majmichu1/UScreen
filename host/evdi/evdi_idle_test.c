@@ -241,6 +241,33 @@ static void buffer_rotation_and_mode(void) {
     assert(!g_latest_valid);
 }
 
+static void stale_rows(void) {
+    for (int writing = 0; writing <= 1; writing++) {
+        mode(16, 6, FOURCC('X','R','2','4'));
+        black_frame();
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 16; x++)
+                g_framebuffer[y * g_mode_stride + 4 * x + g_off_r] = 255;
+        grab_now();
+        consume();
+
+        /* The first band is stale in the fill buffer. Only the last
+           band has changed since the writer took the red frame. */
+        assert(row_is_dirty(g_dirty_fill, 0));
+        unsigned char *frame = g_write;
+        if (writing) g_write = NULL;
+        g_framebuffer[5 * g_mode_stride + g_off_g] = 255;
+        assert(framebuffer_changed(NULL, 0));
+        assert(row_is_dirty(g_dirty_fill, 0) == writing);
+        assert(row_is_dirty(g_dirty_fill, 2));
+        bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill);
+        g_write = frame;
+        assert(!memcmp(g_fill, frame, 32));
+        assert(!memcmp(g_fill + 96, frame + 96, 16));
+        assert(g_fill[5 * 16] == 172);
+    }
+}
+
 static void scaled_pixels(void) {
     g_scale = 2;
     mode(8, 8, FOURCC('X','R','2','4'));
@@ -548,6 +575,7 @@ int main(int argc, char **argv) {
         padding_and_unused_channel();
         comparison_boundaries();
         buffer_rotation_and_mode();
+        stale_rows();
         scaled_pixels();
         lagging_writer();
         vectorized_colour_blocks();
