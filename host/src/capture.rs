@@ -197,6 +197,29 @@ pub struct CaptureConfig {
     pub card: Option<u32>,
 }
 
+impl CaptureConfig {
+    fn conversion_threads(&self) -> Option<u32> {
+        if self.stream_scale != 1 {
+            return None;
+        }
+        if self.fps <= 60 && self.width <= 2560 && self.height <= 1600 {
+            return Some(2);
+        }
+        // Four workers matched the throughput of eight on 2960x1848
+        // video. The helper uses AVX2 only for whole 16-pixel blocks.
+        #[cfg(target_arch = "x86_64")]
+        if self.fps <= 90
+            && self.width <= 2960
+            && self.height <= 1848
+            && self.width.is_multiple_of(16)
+            && std::is_x86_feature_detected!("avx2")
+        {
+            return Some(4);
+        }
+        None
+    }
+}
+
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
@@ -665,11 +688,8 @@ impl CaptureManager {
         if self.config.stream_scale > 1 {
             cmd.args(["--scale", &self.config.stream_scale.to_string()]);
         }
-        // ponytail: two threads are tested through native 2560x1600 at 60 fps;
-        // benchmark larger, scaled or faster modes before extending this policy.
-        if self.config.stream_scale == 1 && self.config.fps <= 60
-            && self.config.width <= 2560 && self.config.height <= 1600 {
-            cmd.args(["--conversion-threads", "2"]);
+        if let Some(threads) = self.config.conversion_threads() {
+            cmd.arg("--conversion-threads").arg(threads.to_string());
         }
 
         cmd.args(["--capture-fifo", &fifo]);
@@ -1821,6 +1841,44 @@ impl<'a> ExpGolombReader<'a> {
 #[cfg(all(test, not(feature = "inproc-encoder")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_threads_follow_the_native_mode_and_cpu() {
+        let mut config = CaptureConfig {
+            width: 2560,
+            height: 1600,
+            ..CaptureConfig::default()
+        };
+        assert_eq!(config.conversion_threads(), Some(2));
+        config.stream_scale = 2;
+        assert_eq!(config.conversion_threads(), None);
+
+        config = CaptureConfig {
+            fps: 90,
+            ..CaptureConfig::default()
+        };
+        #[cfg(target_arch = "x86_64")]
+        let expected = std::is_x86_feature_detected!("avx2").then_some(4);
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected = None;
+        assert_eq!(config.conversion_threads(), expected);
+        for (width, height, fps, scale) in [
+            (2958, 1848, 90, 1),
+            (2976, 1848, 90, 1),
+            (2960, 1850, 90, 1),
+            (2960, 1848, 91, 1),
+            (2960, 1848, 90, 2),
+        ] {
+            let config = CaptureConfig {
+                width,
+                height,
+                fps,
+                stream_scale: scale,
+                ..CaptureConfig::default()
+            };
+            assert_eq!(config.conversion_threads(), None);
+        }
+    }
 
     fn nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut data = vec![0, 0, 0, 1, nal_type];
