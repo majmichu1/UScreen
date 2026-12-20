@@ -11,17 +11,23 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <stdint.h>
 /* Only the public client API. The headers are upstream libevdi 1.15's, kept
    in sync with the library: the previous copies predated the
    ddcci_data_handler member of evdi_event_context, so a struct one pointer
    too short was being handed to a library that reads that member. */
 #include "evdi_lib.h"
+#if defined(__x86_64__)
+#include "evdi_nv12_avx2.h"
+#endif
 
 static evdi_handle g_handle = EVDI_INVALID_HANDLE;
 static int g_device_index = -1;
-static volatile int g_running = 1;
+static _Atomic int g_running = 1;
 
 static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
@@ -33,6 +39,7 @@ static unsigned char *g_framebuffer = NULL;
    capture compares only after they join. Damage need not mean changed pixels. */
 static unsigned char *g_reference_frame = NULL;
 static int g_reference_valid = 0;
+static enum { NEED_FULL_CHECK, CHECKED_FULL, CHECKED_PARTIAL } g_frame_check = NEED_FULL_CHECK;
 static int g_fb_size = 0;
 static int g_mode_w = 0;
 static int g_mode_h = 0;
@@ -58,7 +65,7 @@ static pthread_mutex_t g_swap_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_frame_ready;
 static unsigned char *g_fill = NULL;
 static unsigned char *g_latest = NULL;
-static unsigned char *g_write = NULL;
+static unsigned char *g_write = NULL;  /* NULL while the writer owns the mapping */
 static volatile int g_latest_valid = 0;
 
 /* Per-buffer "which chroma rows are out of date in THIS buffer", one bit per
@@ -118,7 +125,7 @@ static int cmp_int(const void *a, const void *b) {
 }
 
 static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
-static volatile int g_mode_generation = 0; /* bumped on every mode change */
+static _Atomic int g_mode_generation = 0;
 static volatile long long g_grab_count = 0;
 
 /* Where the capture cycle spends its time, printed with the 5s stats. The
@@ -387,6 +394,12 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
 static inline void convert_strip(const conv_job_t *j) {
     const int w = j->w, stride = j->stride;
     const int or_ = g_off_r, og = g_off_g, ob = g_off_b;
+#if defined(__x86_64__)
+    /* Each 16-pixel block fills a cache line in each reference row. */
+    const bool use_avx2 = g_reference_frame && g_mode_bpp == 4 && w % 16 == 0 &&
+        (uintptr_t)g_reference_frame % 64 == 0 && stride % 64 == 0 &&
+        __builtin_cpu_supports("avx2");
+#endif
     for (int cy = j->cy0; cy < j->cy1; cy++) {
         if (!row_is_dirty(j->dirty, cy))
             continue;
@@ -399,8 +412,18 @@ static inline void convert_strip(const conv_job_t *j) {
         unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
+#if defined(__x86_64__)
+        if (use_avx2) {
+            convert_rows_avx2(row0, row1, yo0, yo1, uv, w, or_, og, ob, ref0, ref1);
+            continue;
+        }
+#endif
         convert_rows(row0, row1, yo0, yo1, uv, w, or_, og, ob, ref0, ref1);
     }
+#if defined(__x86_64__)
+    /* Finish streaming stores before this worker signals completion. */
+    if (use_avx2) _mm_sfence();
+#endif
 }
 
 #define MAX_CONV_THREADS 8
@@ -522,11 +545,67 @@ static inline int rgb_row_changed(const u32a *src, const u32a *ref,
     return 0;
 }
 
-static int framebuffer_changed(void) {
-    if (!g_reference_frame || g_mode_bpp != 4)
-        return 1;  /* allocation failure/unsupported layout: keep streaming */
+/* EVDI excludes the right and bottom edges. Overlapping rectangles
+   can cost more to check than the entire frame. */
+static int use_partial_damage(const struct evdi_rect *rects, int n) {
+    uint64_t remaining = (uint64_t)g_mode_w * g_mode_h;
+    for (int i = 0; i < n; i++) {
+        const struct evdi_rect *r = &rects[i];
+        if (r->x1 < 0 || r->x1 >= r->x2 || r->x2 > g_mode_w ||
+            r->y1 < 0 || r->y1 >= r->y2 || r->y2 > g_mode_h)
+            return 0;
+        uint64_t area = (uint64_t)(r->x2 - r->x1) * (r->y2 - r->y1);
+        if (area >= remaining) return 0;
+        remaining -= area;
+    }
+    return n > 0;
+}
 
-    if (!g_reference_valid) return 1;
+static int compare_rect(struct evdi_rect r, uint32_t mask, unsigned char *changed_rows) {
+    int width = g_scale == 1 ? g_mode_w : g_out_w * g_scale;
+    if (r.x2 > width) r.x2 = width;
+    if (r.y2 > g_mode_h) r.y2 = g_mode_h;
+    if (r.x1 >= r.x2) return 0;
+    int span = r.x2 - r.x1;
+    int changed = 0;
+    for (int y = r.y1; y < r.y2; y++) {
+        int cy = y / (2 * g_scale);
+        if (cy >= g_chroma_rows) break;
+        if (row_is_dirty(changed_rows, cy)) continue;
+        size_t offset = (size_t)y * g_mode_stride + (size_t)r.x1 * 4;
+        const u32a *src = (const u32a *)(g_framebuffer + offset);
+        const u32a *ref = (const u32a *)(g_reference_frame + offset);
+        if (memcmp(src, ref, (size_t)span * 4) == 0 ||
+            !rgb_row_changed(src, ref, span, mask))
+            continue;
+        changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
+        changed = 1;
+    }
+    return changed;
+}
+
+/* The fill buffer may be several frames behind the RGB reference. */
+static void reuse_unchanged_rows(const unsigned char *previous,
+                                const unsigned char *changed_rows) {
+    const size_t uv_start = (size_t)g_out_w * g_out_h;
+    for (int cy = 0; cy < g_chroma_rows; cy++) {
+        if (!row_is_dirty(g_dirty_fill, cy) || row_is_dirty(changed_rows, cy))
+            continue;
+        size_t offset = (size_t)cy * g_out_w;
+        memcpy(g_fill + 2 * offset, previous + 2 * offset, 2 * g_out_w);
+        memcpy(g_fill + uv_start + offset, previous + uv_start + offset, g_out_w);
+    }
+    memcpy(g_dirty_fill, changed_rows, (size_t)g_dirty_bytes);
+}
+
+static int framebuffer_changed(const struct evdi_rect *rects, int n) {
+    if (!g_reference_valid || !g_reference_frame || g_mode_bpp != 4) {
+        pthread_mutex_lock(&g_swap_mutex);
+        if (rects) mark_damage(rects, n);
+        else mark_all_dirty();
+        pthread_mutex_unlock(&g_swap_mutex);
+        return 1;
+    }
 
     unsigned char channels[4] = {0};
     channels[g_off_r] = channels[g_off_g] = channels[g_off_b] = 0xff;
@@ -535,43 +614,45 @@ static int framebuffer_changed(void) {
     unsigned char changed_rows[g_dirty_bytes];
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
-    int width = g_scale == 1 ? g_mode_w : g_out_w * g_scale;
-    if (width > g_mode_w) width = g_mode_w;
-    for (int cy = 0; cy < g_chroma_rows; cy++) {
-        int y0 = cy * 2 * g_scale, y1 = y0 + 2 * g_scale;
-        if (y1 > g_mode_h) y1 = g_mode_h;
-        int row_changed = 0;
-        for (int y = y0; y < y1 && !row_changed; y++) {
-            const u32a *src = (const u32a *)(g_framebuffer + (size_t)y * g_mode_stride);
-            const u32a *ref = (const u32a *)(g_reference_frame + (size_t)y * g_mode_stride);
-            if (memcmp(src, ref, (size_t)width * 4) == 0)
-                continue;
-            row_changed = rgb_row_changed(src, ref, width, mask);
+    struct evdi_rect full = {0, 0, g_mode_w, g_mode_h};
+    if (!rects) {
+        changed = compare_rect(full, mask, changed_rows);
+    } else {
+        for (int i = 0; i < n; i++)
+            changed |= compare_rect(rects[i], mask, changed_rows);
+
+        /* A stale row can contain cursor changes outside the damage list. */
+        if (changed) {
+            int rows = 2 * g_scale;
+            for (int cy = 0; cy < g_chroma_rows; cy++) {
+                if (!row_is_dirty(g_dirty_fill, cy) || row_is_dirty(changed_rows, cy))
+                    continue;
+                struct evdi_rect band = {0, cy * rows, g_mode_w, (cy + 1) * rows};
+                compare_rect(band, mask, changed_rows);
+            }
         }
-        if (!row_changed) continue;
-        changed = 1;
-        changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
     }
     if (!changed) return 0;
 
-    /* Preserve each triple buffer's older outstanding rows; add only real new
-       changes, not the compositor's possibly full-output damage hint. */
     pthread_mutex_lock(&g_swap_mutex);
+    /* The previous frame stays valid after unlock until we publish its successor. */
+    const unsigned char *previous = g_latest_valid ? g_latest : g_write;
     for (int i = 0; i < g_dirty_bytes; i++) {
-        g_dirty_fill[i]   |= changed_rows[i];
+        if (!previous) g_dirty_fill[i] |= changed_rows[i];
         g_dirty_latest[i] |= changed_rows[i];
         g_dirty_write[i]  |= changed_rows[i];
     }
     pthread_mutex_unlock(&g_swap_mutex);
+    if (previous) reuse_unchanged_rows(previous, changed_rows);
     return 1;
 }
 
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
    publish it as the latest frame. Called from the event-loop thread. */
-static void publish_frame(void) {
+static void publish_frame(const struct evdi_rect *rects, int n) {
     if (!g_buffers_ready || !g_framebuffer)
         return;
-    if (!framebuffer_changed())
+    if (!framebuffer_changed(rects, n))
         return;  /* writer retains the last frame and its normal idle keepalive */
 
     /* Only the rows this particular buffer is missing. */
@@ -595,6 +676,19 @@ static void publish_frame(void) {
 
 static int g_buffer_registered = 0;
 
+/* The FIFO may still reference these pages after a disconnect.
+   munmap leaves the queued bytes intact. */
+static unsigned char *alloc_frame(size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void release_frames(void) {
+    if (g_fill) munmap(g_fill, g_packed_size);
+    if (g_latest) munmap(g_latest, g_packed_size);
+    if (g_write) munmap(g_write, g_packed_size);
+}
+
 static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     (void)user_data;
     fprintf(stderr, "[evdi-helper] Mode: %dx%d@%dHz %dbpp fmt=0x%x\n",
@@ -608,7 +702,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
        mode event, so the next frame simply uses the new order. */
     set_pixel_order(mode.pixel_format);
     g_reference_valid = 0;
-    mark_all_dirty();
+    g_frame_check = NEED_FULL_CHECK;
 
     int new_w = mode.width;
     int new_h = mode.height;
@@ -648,7 +742,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     free(g_framebuffer);
     free(g_reference_frame);
-    g_reference_frame = malloc((size_t)g_fb_size);
+    g_reference_frame = aligned_alloc(64, (size_t)g_fb_size);
     /* The kernel copies the damaged part of the scanout buffer into this
        on every grab — the whole 22 MB when the compositor reports full
        damage, which KWin does for this output. That copy is a large share
@@ -677,10 +771,11 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     if (g_out_h < 2) g_out_h = 2;
 
     /* Packed buffers hold NV12 (Y plane + half-size interleaved CbCr). */
+    release_frames();
     g_packed_size = g_out_w * g_out_h * 3 / 2;
-    free(g_fill);   g_fill = malloc(g_packed_size);
-    free(g_latest); g_latest = malloc(g_packed_size);
-    free(g_write);  g_write = malloc(g_packed_size);
+    g_fill = alloc_frame(g_packed_size);
+    g_latest = alloc_frame(g_packed_size);
+    g_write = alloc_frame(g_packed_size);
 
     /* Fresh buffers hold nothing, so every row is stale in all of them. */
     g_chroma_rows = g_out_h / 2;
@@ -688,8 +783,6 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     free(g_dirty_fill);   g_dirty_fill   = malloc((size_t)g_dirty_bytes);
     free(g_dirty_latest); g_dirty_latest = malloc((size_t)g_dirty_bytes);
     free(g_dirty_write);  g_dirty_write  = malloc((size_t)g_dirty_bytes);
-    if (g_dirty_fill && g_dirty_latest && g_dirty_write)
-        mark_all_dirty();
 
     if (!g_framebuffer || !g_fill || !g_latest || !g_write
             || !g_dirty_fill || !g_dirty_latest || !g_dirty_write) {
@@ -717,7 +810,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_buffers_ready = 1;
     pthread_cond_signal(&g_frame_ready);
     pthread_mutex_unlock(&g_swap_mutex);
-    publish_frame();
+    publish_frame(NULL, 0);
 
     g_have_mode = 1;
     g_update_pending = 0;
@@ -727,29 +820,36 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
 static void grab_now(void) {
     struct evdi_rect rects[64];
-    int num_rects = 64;
+    const int capacity = (int)(sizeof(rects) / sizeof(rects[0]));
+    int num_rects = capacity;
     long long t0 = now_us();
     evdi_grab_pixels(g_handle, rects, &num_rects);
     g_grab_sum_us += now_us() - t0;
     g_grab_n++;
-    if (num_rects <= 0) g_empty_n++;
-    if (num_rects > 0) {
-        g_grab_count++;
-        g_grab_us = now_us();
-        /* Under the swap lock: the writer thread reassigns the mask pointers
-           when it takes a frame, so touching them unlocked would race.
-           If the driver returned more rectangles than we gave it room for,
-           we cannot know what else changed — repaint everything. */
-        if (!g_reference_frame || !g_reference_valid || g_mode_bpp != 4) {
-            pthread_mutex_lock(&g_swap_mutex);
-            if (num_rects >= (int)(sizeof(rects) / sizeof(rects[0])))
-                mark_all_dirty();
-            else
-                mark_damage(rects, num_rects);
-            pthread_mutex_unlock(&g_swap_mutex);
-        }
-        publish_frame();
+    if (num_rects <= 0) {
+        /* libevdi also returns zero if the driver failed during a copy. */
+        g_empty_n++;
+        g_frame_check = NEED_FULL_CHECK;
+        return;
     }
+    g_grab_count++;
+    g_grab_us = now_us();
+    if (g_frame_check != NEED_FULL_CHECK && num_rects < capacity &&
+        use_partial_damage(rects, num_rects)) {
+        publish_frame(rects, num_rects);
+        g_frame_check = g_reference_valid ? CHECKED_PARTIAL : CHECKED_FULL;
+    } else {
+        publish_frame(NULL, 0);
+        g_frame_check = CHECKED_FULL;
+    }
+}
+
+/* The driver can blend the cursor outside the damage list. Check the last
+   buffer once even if the desktop goes still. No extra EVDI grab is needed. */
+static void recheck_partial_frame(void) {
+    if (g_frame_check != CHECKED_PARTIAL) return;
+    publish_frame(NULL, 0);
+    g_frame_check = CHECKED_FULL;
 }
 
 static void on_update_ready(int buffer_to_be_updated, void *user_data) {
@@ -808,18 +908,60 @@ static int try_open_fifo(void) {
     return fd;
 }
 
-/* Writer thread: sends the most recent frame, woken by the grabber rather than
-   by a timer, and rate-limited so it never exceeds the target fps.
+enum frame_pages { REUSABLE, IN_FIFO, RETIRE };
 
-   The previous version free-ran on clock_nanosleep, entirely independent of
-   when a frame was actually grabbed. A frame published just after a tick had to
-   wait a whole period before being sent — half a frame of pure added latency on
-   average, for nothing. Waiting on the condition variable removes that: the
-   frame goes out as soon as it exists, and the minimum-interval check below
-   still caps the rate.
+/* Both encoders use read(). The FIFO must drain before capture can
+   overwrite a frame sent by vmsplice. POLLOUT only means there is room. */
+static enum frame_pages wait_for_reader(int fd, int generation) {
+    long long deadline = now_ms() + 250;
+    while (g_running && generation == g_mode_generation) {
+        int unread;
+        if (ioctl(fd, FIONREAD, &unread) < 0) break;
+        if (!unread) return REUSABLE;
+        if (now_ms() >= deadline) break;
+        struct pollfd pfd = { .fd = fd };
+        int ready = poll(&pfd, 1, 1);
+        if (ready > 0 || (ready < 0 && errno != EINTR)) break;
+    }
+    return RETIRE;
+}
 
-   FIFO writes run outside the swap lock, and the FIFO is reopened
-   automatically when the encoder restarts. */
+static bool send_frame(int fd, unsigned char *frame, size_t size, int generation,
+                       bool *use_vmsplice, enum frame_pages *pages) {
+    size_t offset = 0;
+    /* Drop an obsolete frame only before its first byte. A reader that
+       stays connected across a mode change still needs the whole frame. */
+    while (offset < size && g_running && (offset || generation == g_mode_generation)) {
+        ssize_t n;
+        if (*use_vmsplice && size > PIPE_BUF) {
+            struct iovec part = { .iov_base = frame + offset, .iov_len = size - offset };
+            n = vmsplice(fd, &part, 1, SPLICE_F_NONBLOCK);
+            if (n > 0 && *pages == REUSABLE) *pages = IN_FIFO;
+            if (n < 0 && errno != EAGAIN && errno != EINTR && errno != EPIPE) {
+                *use_vmsplice = false;
+                continue;
+            }
+        } else {
+            n = write(fd, frame + offset, size - offset);
+        }
+        if (n > 0) {
+            offset += (size_t)n;
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN) return false;
+
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int ready = poll(&pfd, 1, 250);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready == 0 && !offset) return false;
+        if (ready < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+    }
+    return offset == size;
+}
+
+/* Waiting for a timer tick can add a full frame of latency. */
 static void *writer_thread(void *arg) {
     (void)arg;
     const long period_ns = 1000000000L / (g_fps > 0 ? g_fps : 60);
@@ -827,6 +969,8 @@ static void *writer_thread(void *arg) {
     clock_gettime(CLOCK_MONOTONIC, &next_allowed);
     int have_frame = 0;
     int frame_generation = -1;
+    bool use_vmsplice = true;
+    enum frame_pages pages = REUSABLE;
 
     while (g_running) {
         if (g_capture_fifo_fd < 0) {
@@ -872,9 +1016,29 @@ static void *writer_thread(void *arg) {
             /* Buffers were reallocated; previous g_write content is gone */
             frame_generation = g_mode_generation;
             have_frame = 0;
+            pages = REUSABLE;
         }
         int fresh = 0;
         if (g_latest_valid) {
+            /* Keepalives can share the same pages until conversion needs to overwrite them. */
+            if (pages == IN_FIFO) {
+                pthread_mutex_unlock(&g_swap_mutex);
+                pages = wait_for_reader(g_capture_fifo_fd, frame_generation);
+                continue;
+            }
+            if (pages == RETIRE) {
+                unsigned char *replacement = alloc_frame(g_packed_size);
+                if (!replacement) {
+                    pthread_mutex_unlock(&g_swap_mutex);
+                    fprintf(stderr, "[evdi-helper] Failed to replace queued frame\n");
+                    g_running = 0;
+                    break;
+                }
+                munmap(g_write, g_packed_size);
+                g_write = replacement;
+                memset(g_dirty_write, 0xff, (size_t)g_dirty_bytes);
+                pages = REUSABLE;
+            }
             unsigned char *tmp = g_write;
             g_write = g_latest;
             g_latest = tmp;
@@ -886,21 +1050,17 @@ static void *writer_thread(void *arg) {
             have_frame = 1;
             fresh = 1;
         }
-        /* Nothing changed on screen: don't re-send the identical frame.
-           A motionless desktop was still pushing 60 full NV12 frames a second
-           through the FIFO — 8.2MB each, roughly half a gigabyte per second of
-           pure memory traffic, plus an encode for every one of them, all to
-           transmit no new information. The occasional keepalive keeps the
-           encoder and the client's read timeout alive. */
         long long now_ms_write = now_ms();
-        if (!have_frame || (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS)) {
+        if (!have_frame || (!fresh && now_ms_write - g_last_write_ms < IDLE_KEEPALIVE_MS)) {
             pthread_mutex_unlock(&g_swap_mutex);
             continue;
         }
         g_last_write_ms = now_ms_write;
-        int size = g_packed_size;
+
+        /* A mode change can free any buffer still in the pool while we write. */
+        size_t size = g_packed_size;
         unsigned char *frame = g_write;
-        g_write = NULL;  /* Owned by this write, even if the mode changes. */
+        g_write = NULL;
         pthread_mutex_unlock(&g_swap_mutex);
 
         /* Rate limit against an absolute schedule, never against "now".
@@ -926,42 +1086,22 @@ static void *writer_thread(void *arg) {
             next_allowed.tv_sec += 1;
         }
 
-        /* Finish a partial raw frame before starting another. The timed
-           poll and nonblocking write keep shutdown bounded if a reader stalls. */
-        const unsigned char *ptr = frame;
-        size_t remaining = (size_t)size;
-        while (remaining > 0 && g_running) {
-            struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-            int pr = poll(&wfd, 1, 250);
-            /* A reader that stays open still expects the rest of a partial frame. */
-            if ((pr < 0 && errno == EINTR) || (pr == 0 && remaining < (size_t)size))
-                continue;
-            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
-                close(g_capture_fifo_fd);
-                g_capture_fifo_fd = -1;
-                break;
-            }
-            ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
-            if (written <= 0) {
-                if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-                fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
-                close(g_capture_fifo_fd);
-                g_capture_fifo_fd = -1;
-                break;
-            }
-            ptr += written;
-            remaining -= (size_t)written;
+        bool sent = send_frame(g_capture_fifo_fd, frame, size, frame_generation,
+                               &use_vmsplice, &pages);
+        if (!sent) {
+            if (pages == IN_FIFO) pages = RETIRE;
+            close(g_capture_fifo_fd);
+            g_capture_fifo_fd = -1;
         }
         pthread_mutex_lock(&g_swap_mutex);
         if (frame_generation == g_mode_generation)
             g_write = frame;
         else
-            free(frame);
+            munmap(frame, size);
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */
-        if (fresh && remaining == 0 && g_write_grab_us > 0
+        if (fresh && sent && frame_generation == g_mode_generation && g_write_grab_us > 0
                 && g_lat_count < LAT_SAMPLES) {
             long long d = now_us() - g_write_grab_us;
             if (d >= 0 && d < 1000000)
@@ -1064,9 +1204,10 @@ static void run_event_loop(evdi_handle handle) {
            desktop (#41). The writer thread keeps the stream alive on its own
            while nothing is grabbed. */
 
-        /* Fallback grab once a second in case no events flow at all */
+        /* Check the cached frame before a fallback grab can overwrite it. */
         if ((now - last_fallback_grab_ms) >= 1000) {
             last_fallback_grab_ms = now;
+            recheck_partial_frame();
             if (!g_update_pending)
                 grab_now();
         }
@@ -1309,9 +1450,7 @@ int main(int argc, char *argv[]) {
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
     free(g_reference_frame);
-    free(g_fill);
-    free(g_latest);
-    free(g_write);
+    release_frames();
     free(g_dirty_fill);
     free(g_dirty_latest);
     free(g_dirty_write);
