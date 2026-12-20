@@ -915,7 +915,7 @@ fn check_config(r: &mut Report, cfg: &FileConfig) {
             "fps on disk",
             &format!("{} — clamped to {} at runtime", raw_fps, cfg.fps),
         );
-        r.hint("the generated EDID is capped at 90 Hz, so anything above is duplicate frames");
+        r.hint(&format!("Set the frame rate to {MAX_FPS} fps or lower."));
     } else {
         r.line(Level::Ok, "fps", &format!("{}", cfg.fps));
     }

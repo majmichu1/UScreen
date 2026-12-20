@@ -7,6 +7,8 @@
 #include <sys/resource.h>
 
 static int grabs;
+static const struct evdi_rect *damage;
+static int damage_count;
 
 void evdi_register_buffer(evdi_handle handle, struct evdi_buffer buffer) {
     (void)handle; (void)buffer;
@@ -19,8 +21,21 @@ void evdi_unregister_buffer(evdi_handle handle, int id) {
 void evdi_grab_pixels(evdi_handle handle, struct evdi_rect *rects, int *n) {
     (void)handle;
     grabs++;
+    if (damage) {
+        assert(damage_count <= *n);
+        memcpy(rects, damage, damage_count * sizeof(*rects));
+        *n = damage_count;
+        return;
+    }
     rects[0] = (struct evdi_rect){0, 0, g_mode_w, g_mode_h};
     *n = 1;  /* reproduce full damage even when the pixels are unchanged */
+}
+
+static void grab_damage(const struct evdi_rect *rects, int n) {
+    damage = rects;
+    damage_count = n;
+    grab_now();
+    damage = NULL;
 }
 
 static void mode(int w, int h, unsigned fmt) {
@@ -54,6 +69,85 @@ static void static_damage(void) {
         assert(!g_latest_valid && "identical full damage must stay idle");
     }
     assert(grabs == before + 120); /* every EVDI grab still gets serviced */
+}
+
+static void partial_damage(void) {
+    mode(40, 10, FOURCC('X','R','2','4'));
+    black_frame();
+    const struct evdi_rect rects[] = {{3, 1, 22, 4}, {18, 3, 24, 5}, {39, 9, 40, 10}};
+    g_framebuffer[g_mode_stride + 3 * 4 + 3] ^= 255;
+    grab_damage(rects, 3);
+    assert(!g_latest_valid);
+    g_framebuffer[g_mode_stride + 3 * 4 + g_off_r] = 255;
+    g_framebuffer[3 * g_mode_stride + 21 * 4 + g_off_r] = 255;
+    g_framebuffer[4 * g_mode_stride + 23 * 4 + g_off_r] = 255;
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 255;
+    grab_damage(rects, 3);
+    consume();
+    assert(g_write[43] == 63 && g_write[141] == 63);
+    assert(g_write[183] == 63 && g_write[399] == 63);
+    grab_damage(rects, 3);
+    assert(!g_latest_valid);
+
+    /* A cursor can land just outside the reported damage. */
+    g_framebuffer[g_mode_stride + 22 * 4 + g_off_r] = 255;
+    g_framebuffer[4 * g_mode_stride + 3 * 4 + g_off_r] = 255;
+    grab_damage(rects, 1);
+    assert(!g_latest_valid && "the comparison must stop at x2 and y2");
+    int before = grabs;
+    recheck_partial_frame();
+    consume();
+    assert(g_write[62] == 63 && g_write[163] == 63);
+    recheck_partial_frame();
+    assert(!g_latest_valid && grabs == before);
+
+    /* Updating the RGB reference can hide a change outside the damage list. */
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 0;
+    grab_damage(&rects[2], 1);
+    consume();
+    g_framebuffer[9 * g_mode_stride + 39 * 4 + g_off_r] = 255;
+    for (int i = 0; i < 4; i++) {
+        g_framebuffer[g_mode_stride + 3 * 4 + g_off_r] ^= 255;
+        grab_damage(rects, 1);
+        consume();
+        assert(g_write[399] == 63);
+    }
+}
+
+static void damage_fallbacks(void) {
+    const struct evdi_rect small = {0, 0, 1, 1};
+    mode(8, 8, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, g_fb_size);
+    grab_damage(&small, 1);
+    consume();
+    assert(g_write[63] == 16);
+    const struct evdi_rect invalid[] = {
+        {-1, 0, 1, 1}, {1, 1, 1, 2}, {0, 3, 1, 2}, {0, 0, 9, 1}, {0, 0, 1, 9},
+    };
+    unsigned char *red = g_framebuffer + 7 * g_mode_stride + 7 * 4 + g_off_r;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        const struct evdi_rect pair[] = {small, invalid[i]};
+        *red ^= 255;
+        grab_damage(pair, 2);
+        consume();
+        assert(g_write[63] == (*red ? 63 : 16));
+        grab_damage(pair, 2);
+        assert(!g_latest_valid);
+    }
+    *red ^= 255;
+    grab_damage(&small, 0);
+    assert(!g_latest_valid);
+    grab_damage(&small, 1);
+    consume();
+    assert(g_write[63] == 16);
+    mode(10, 8, FOURCC('X','R','2','4'));
+    black_frame();
+    struct evdi_rect saturated[64];
+    for (int i = 0; i < 64; i++) saturated[i] = small;
+    g_framebuffer[7 * g_mode_stride + 9 * 4 + g_off_r] = 255;
+    grab_damage(saturated, 64);
+    consume();
+    assert(g_write[79] == 63);
 }
 
 static void padding_and_unused_channel(void) {
@@ -146,13 +240,39 @@ static void buffer_rotation_and_mode(void) {
     assert(!g_latest_valid);
 }
 
+static void stale_rows(void) {
+    for (int writing = 0; writing <= 1; writing++) {
+        mode(16, 6, FOURCC('X','R','2','4'));
+        black_frame();
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 16; x++)
+                g_framebuffer[y * g_mode_stride + 4 * x + g_off_r] = 255;
+        grab_now();
+        consume();
+
+        assert(row_is_dirty(g_dirty_fill, 0));
+        unsigned char *frame = g_write;
+        if (writing) g_write = NULL;
+        g_framebuffer[5 * g_mode_stride + g_off_g] = 255;
+        assert(framebuffer_changed(NULL, 0));
+        assert(row_is_dirty(g_dirty_fill, 0) == writing);
+        assert(row_is_dirty(g_dirty_fill, 2));
+        bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill);
+        g_write = frame;
+        assert(!memcmp(g_fill, frame, 32));
+        assert(!memcmp(g_fill + 96, frame + 96, 16));
+        assert(g_fill[5 * 16] == 172);
+    }
+}
+
 static void scaled_pixels(void) {
     g_scale = 2;
     mode(8, 8, FOURCC('X','R','2','4'));
     consume();
     black_frame();
     g_framebuffer[7 * g_mode_stride + 7 * 4 + g_off_r] = 255;
-    grab_now();
+    const struct evdi_rect last = {7, 7, 8, 8};
+    grab_damage(&last, 1);
     consume();
     assert(g_write[15] == 28); /* one red source pixel in a 2x2 black block */
     grab_now();
@@ -210,6 +330,45 @@ static void vectorized_colour_blocks(void) {
     g_scale = 1;
 }
 
+static void native_conversion_parity(void) {
+    const unsigned formats[] = {FOURCC('X','R','2','4'), FOURCC('X','B','2','4'),
+                                FOURCC('R','X','2','4'), FOURCC('B','X','2','4')};
+    const int widths[] = {16, 32, 46, 48, 2960};
+    uint32_t seed = 73;
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        for (size_t n = 0; n < sizeof(widths) / sizeof(widths[0]); n++) {
+            int w = widths[n];
+            mode(w, 34, formats[f]);
+            consume();
+            for (int i = 0; i < g_fb_size; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                g_framebuffer[i] = (unsigned char)(seed >> 24);
+            }
+            memset(g_framebuffer, 255, 16 * 4);
+            memset(g_framebuffer + g_mode_stride, 0, 16 * 4);
+            unsigned char *expected = malloc(g_packed_size);
+            assert(expected && g_reference_frame);
+            for (int cy = 0; cy < g_chroma_rows; cy++) {
+                unsigned char *row = g_framebuffer + cy * 2 * g_mode_stride;
+                unsigned char *y = expected + cy * 2 * w;
+                convert_rows(row, row + g_mode_stride, y, y + w,
+                             expected + (g_out_h + cy) * w, w,
+                             g_off_r, g_off_g, g_off_b, NULL, NULL);
+            }
+            grab_now();
+            consume();
+            assert(!memcmp(expected, g_write, g_packed_size));
+            for (int y = 0; y < g_mode_h; y++) {
+                size_t offset = (size_t)y * g_mode_stride;
+                assert(!memcmp(g_reference_frame + offset, g_framebuffer + offset, 4 * w));
+            }
+            grab_now();
+            assert(!g_latest_valid);
+            free(expected);
+        }
+    }
+}
+
 static long writer_sleeps;
 
 static void *measured_writer(void *arg) {
@@ -219,6 +378,87 @@ static void *measured_writer(void *arg) {
     assert(getrusage(RUSAGE_THREAD, &after) == 0);
     writer_sleeps = after.ru_nvcsw - before.ru_nvcsw;
     return result;
+}
+
+static void read_pixels(int fd, unsigned char *dst, size_t size) {
+    while (size) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        assert(poll(&pfd, 1, 1500) == 1);
+        ssize_t n = read(fd, dst, size);
+        assert(n > 0);
+        dst += n;
+        size -= (size_t)n;
+    }
+}
+
+static void check_nv12(const unsigned char *frame, int y, int u, int v) {
+    int pixels = g_out_w * g_out_h;
+    for (int i = 0; i < pixels; i++) assert(frame[i] == y);
+    for (int i = pixels; i < g_packed_size; i += 2)
+        assert(frame[i] == u && frame[i + 1] == v);
+}
+
+static void fifo_backpressure(void) {
+    mode(320, 240, FOURCC('X','R','2','4'));
+    int fds[2];
+    assert(pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0);
+    int capacity = fcntl(fds[1], F_SETPIPE_SZ, 4096);
+    assert(capacity > 0 && capacity < g_packed_size);
+    unsigned char *received = malloc(g_packed_size);
+    assert(received);
+    g_capture_fifo_fd = fds[1];
+    g_fifo_path = "";
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    /* Pause mid-frame longer than one poll timeout. */
+    read_pixels(fds[0], received, 1);
+    memset(g_framebuffer, 0, g_fb_size);
+    for (int y = 0; y < g_mode_h; y++)
+        for (int x = 0; x < g_mode_w; x++)
+            g_framebuffer[y * g_mode_stride + x * 4 + g_off_r] = 255;
+    grab_now();
+    usleep(300000);
+    read_pixels(fds[0], received + 1, g_packed_size - 1);
+    check_nv12(received, 37, 128, 128);
+
+    /* The last page of the red frame must survive buffer reuse. */
+    read_pixels(fds[0], received, g_packed_size - 64);
+    memset(g_framebuffer, 255, g_fb_size);
+    grab_now();
+    long long start = now_ms();
+    for (;;) {
+        pthread_mutex_lock(&g_swap_mutex);
+        int taken = !g_latest_valid;
+        pthread_mutex_unlock(&g_swap_mutex);
+        if (taken) break;
+        assert(now_ms() - start < 1500);
+        usleep(1000);
+    }
+    memset(g_framebuffer, 0x80, g_fb_size);
+    grab_now();
+    memset(g_framebuffer, 0, g_fb_size);
+    grab_now();
+    read_pixels(fds[0], received + g_packed_size - 64, 64);
+    check_nv12(received, 63, 103, 240);
+    read_pixels(fds[0], received, g_packed_size);
+    check_nv12(received, 235, 128, 128);
+    read_pixels(fds[0], received, g_packed_size);
+    check_nv12(received, 16, 128, 128);
+
+    memset(g_framebuffer, 255, g_fb_size);
+    grab_now();
+    read_pixels(fds[0], received, 1);
+    assert(received[0] == 235);
+    mode(8, 8, FOURCC('X','R','2','4'));
+    g_running = 0;
+    close(fds[0]);
+    pthread_join(writer, NULL);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    free(received);
+    puts("PASS: FIFO backpressure, buffer rotation and mode change during a write");
 }
 
 static void fifo_keepalive(void) {
@@ -310,6 +550,7 @@ static void no_reference_memory(void) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -322,13 +563,18 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || strcmp(argv[1], "writer") != 0) {
         static_damage();
+        partial_damage();
+        damage_fallbacks();
         padding_and_unused_channel();
         comparison_boundaries();
         buffer_rotation_and_mode();
+        stale_rows();
         scaled_pixels();
         lagging_writer();
         vectorized_colour_blocks();
+        native_conversion_parity();
     }
+    fifo_backpressure();
     fifo_keepalive();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);

@@ -93,7 +93,7 @@ fn config_path() -> PathBuf {
 // mirroring it here — the duplication is what let these drift in the first place.
 const MAX_BITRATE_KBPS: u32 = 60_000;
 const MIN_BITRATE_KBPS: u32 = 1_000;
-const MAX_FPS: u32 = 90;
+const MAX_FPS: u32 = 120;
 const MIN_FPS: u32 = 10;
 const DEFAULT_QUALITY: u32 = 18;
 const MIN_QUALITY: u32 = 12;
@@ -790,13 +790,10 @@ impl eframe::App for App {
                     ui.end_row();
 
                     ui.label("Frame rate");
-                    // 120 is not offered: EDID 1.4 stores the pixel clock in 16
-                    // bits and 2960x1848@120 overflows it, so the virtual mode
-                    // is capped at 90 Hz.
                     egui::ComboBox::from_id_salt("fps")
                         .selected_text(format!("{} fps", self.cfg.fps))
                         .show_ui(ui, |ui| {
-                            for f in [30u32, 60, 90] {
+                            for f in [30u32, 60, 90, MAX_FPS] {
                                 ui.selectable_value(&mut self.cfg.fps, f, format!("{} fps", f));
                             }
                         });

@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
@@ -197,6 +197,28 @@ pub struct CaptureConfig {
     pub card: Option<u32>,
 }
 
+impl CaptureConfig {
+    fn conversion_threads(&self) -> Option<u32> {
+        if self.stream_scale != 1 {
+            return None;
+        }
+        if self.fps <= 60 && self.width <= 2560 && self.height <= 1600 {
+            return Some(2);
+        }
+        // Four AVX2 workers matched eight at 60 and 90 fps on 2960x1848 video.
+        #[cfg(target_arch = "x86_64")]
+        if self.fps <= 120
+            && self.width <= 2960
+            && self.height <= 1848
+            && self.width.is_multiple_of(16)
+            && std::is_x86_feature_detected!("avx2")
+        {
+            return Some(4);
+        }
+        None
+    }
+}
+
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
@@ -255,10 +277,7 @@ pub struct CaptureManager {
     /// needs to address this tablet's output (the input mapping does).
     card_tx: watch::Sender<Option<u32>>,
     latency: crate::latency::LatencyTracker,
-    /// Set by the stream server when a client attaches. The in-process encoder
-    /// turns the next frame into a keyframe, so a client joining an idle screen
-    /// gets a picture immediately instead of waiting for the scheduled one.
-    /// The CLI encoder has no way to honour this.
+    /// The FFmpeg CLI follows its own keyframe schedule.
     #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -303,8 +322,6 @@ impl CaptureManager {
         self.latency.clone()
     }
 
-    /// Shared with the stream server so a connecting client can ask for a
-    /// keyframe rather than waiting for one.
     #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     pub fn idr_request_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.idr_wanted.clone()
@@ -643,17 +660,12 @@ impl CaptureManager {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        // EDID 1.4 pixel-clock field is 16-bit (max 655 MHz).
-        // 2960×1848 @120 Hz needs ~706 MHz which overflows.
-        // Cap the EDID at 90 Hz so KDE can render at 90 fps; the helper
-        // captures at the configured fps independently via clock_nanosleep.
-        let edid_fps = self.config.fps.min(90);
         let edid_path = match &self.config.edid_path {
             Some(p) => p.clone(),
             None => crate::edid::ensure_edid_sized(
                 self.config.width,
                 self.config.height,
-                edid_fps,
+                self.config.fps,
                 self.config.width_mm,
                 self.config.height_mm,
                 self.config.instance,
@@ -666,11 +678,8 @@ impl CaptureManager {
         if self.config.stream_scale > 1 {
             cmd.args(["--scale", &self.config.stream_scale.to_string()]);
         }
-        // ponytail: two threads are tested through native 2560x1600 at 60 fps;
-        // benchmark larger, scaled or faster modes before extending this policy.
-        if self.config.stream_scale == 1 && self.config.fps <= 60
-            && self.config.width <= 2560 && self.config.height <= 1600 {
-            cmd.args(["--conversion-threads", "2"]);
+        if let Some(threads) = self.config.conversion_threads() {
+            cmd.arg("--conversion-threads").arg(threads.to_string());
         }
 
         cmd.args(["--capture-fifo", &fifo]);
@@ -813,8 +822,7 @@ impl CaptureManager {
         if self.config.ten_bit && !ten_bit {
             warn!("10-bit was asked for but {} is 8-bit only — ignoring", encoder);
         }
-        // Keyframe every second: enough for fast client joins without
-        // burning the whole bitrate budget on IDR frames.
+        // On an idle desktop, a GOP can last longer than one second.
         let gop = fps.max(1);
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
@@ -1012,7 +1020,7 @@ impl CaptureManager {
 
     pub async fn stream_frames(
         &mut self,
-        tx: broadcast::Sender<VideoPacket>,
+        tx: crate::stream::VideoSender,
         mut settings_rx: watch::Receiver<EncoderSettings>,
         mut display_rx: watch::Receiver<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -1218,16 +1226,16 @@ impl CaptureManager {
                         );
                     }
                     let (tx2, cc, idr, stopc, lat) = (
-                        tx.clone(),
+                        tx.packets.clone(),
                         self.codec_config.clone(),
                         self.idr_wanted.clone(),
                         stop_encode.clone(),
                         self.latency.clone(),
                     );
+                    let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo_path_for(self.config.instance), &name, w, h, fps, bitrate, quality, tx2, cc, idr, stopc,
-                            lat,
+                            &fifo, &name, w, h, fps, bitrate, quality, tx2, cc, idr, stopc, lat,
                         )
                     })
                 }
@@ -1417,7 +1425,7 @@ impl CaptureManager {
     #[cfg(not(feature = "inproc-encoder"))]
     async fn read_loop(
         mut stdout: impl tokio::io::AsyncRead + Unpin,
-        tx: broadcast::Sender<VideoPacket>,
+        tx: crate::stream::VideoSender,
         codec_config: Arc<Mutex<Option<Bytes>>>,
         latency: crate::latency::LatencyTracker,
         codec: Codec,
@@ -1448,6 +1456,7 @@ impl CaptureManager {
                 .flat_map(|frame| packetizer.push_frame(frame))
                 .collect();
 
+            // The AVI demuxer exposes codec headers only after the full frame arrives.
             if !config_extracted {
                 if let Some(config) = packetizer.codec_config() {
                     info!("Extracted codec config (SPS+PPS): {} bytes", config.len());
@@ -1455,17 +1464,15 @@ impl CaptureManager {
                         *cc = Some(config);
                     }
                     config_extracted = true;
-                } else if total > 1024 * 1024 {
-                    warn!("Could not find SPS/PPS in first 1MB of stream");
-                    config_extracted = true;
                 }
             }
 
             for data in access_units {
                 frames += 1;
-                if tx.receiver_count() > 0 {
+                if tx.packets.receiver_count() > 0 {
                     latency.on_encoded(data.seq);
-                    let _ = tx.send(data);
+                    let _ = tx.packets.send(data);
+                    tx.wait_for_room().await;
                 }
             }
             latency.maybe_report();
@@ -1822,6 +1829,47 @@ impl<'a> ExpGolombReader<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn conversion_threads_follow_the_native_mode_and_cpu() {
+        let mut config = CaptureConfig {
+            width: 2560,
+            height: 1600,
+            ..CaptureConfig::default()
+        };
+        assert_eq!(config.conversion_threads(), Some(2));
+        config.stream_scale = 2;
+        assert_eq!(config.conversion_threads(), None);
+
+        config = CaptureConfig {
+            fps: 90,
+            ..CaptureConfig::default()
+        };
+        #[cfg(target_arch = "x86_64")]
+        let expected = std::is_x86_feature_detected!("avx2").then_some(4);
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected = None;
+        for fps in [90, 120] {
+            config.fps = fps;
+            assert_eq!(config.conversion_threads(), expected);
+        }
+        for (width, height, fps, scale) in [
+            (2958, 1848, 90, 1),
+            (2976, 1848, 90, 1),
+            (2960, 1850, 90, 1),
+            (2960, 1848, 121, 1),
+            (2960, 1848, 90, 2),
+        ] {
+            let config = CaptureConfig {
+                width,
+                height,
+                fps,
+                stream_scale: scale,
+                ..CaptureConfig::default()
+            };
+            assert_eq!(config.conversion_threads(), None);
+        }
+    }
+
     fn nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut data = vec![0, 0, 0, 1, nal_type];
         data.extend_from_slice(payload);
@@ -1838,6 +1886,34 @@ mod tests {
     /// A slice NAL whose first payload bit is `first_slice_segment_in_pic_flag`.
     fn hevc_slice(nal_type: u8, first_in_pic: bool) -> Vec<u8> {
         hevc_nal(nal_type, &[if first_in_pic { 0x80 } else { 0x00 }, 0x00])
+    }
+
+    #[tokio::test]
+    async fn caches_the_codec_config_when_the_first_avi_frame_exceeds_one_mib() {
+        let headers = [
+            hevc_nal(HEVC_NAL_VPS, &[1, 2]),
+            hevc_nal(HEVC_NAL_SPS, &[3, 4]),
+            hevc_nal(HEVC_NAL_PPS, &[5, 6]),
+        ]
+        .concat();
+        let mut frame = headers.clone();
+        frame.extend(hevc_slice(19, true));
+        frame.resize(2 * 1024 * 1024, 0x55);
+        let mut avi = b"movi00dc".to_vec();
+        avi.extend((frame.len() as u32).to_le_bytes());
+        avi.extend(frame);
+        let (tx, _) = crate::stream::video_channel();
+        let config = Arc::new(Mutex::new(None));
+        CaptureManager::read_loop(
+            &avi[..],
+            tx,
+            config.clone(),
+            crate::latency::LatencyTracker::new(),
+            Codec::Hevc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.lock().unwrap().as_deref(), Some(headers.as_slice()));
     }
 
     #[test]

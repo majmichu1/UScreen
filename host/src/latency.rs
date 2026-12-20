@@ -34,6 +34,9 @@ struct Inner {
     /// Frames that were sent but whose acknowledgement never arrived before
     /// they aged out — a direct sign of frames being dropped downstream.
     lost: u64,
+    /// ACK gaps include idle time and waits for a keyframe.
+    last_ack: Option<Instant>,
+    max_ack_gap: std::time::Duration,
     last_report: Option<Instant>,
     encoded_history: VecDeque<(Instant, u32)>,
 }
@@ -92,7 +95,11 @@ impl LatencyTracker {
             return;
         };
         let (_, at) = g.sent[pos];
-        let micros = at.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let now = Instant::now();
+        if let Some(last) = g.last_ack.replace(now) {
+            g.max_ack_gap = g.max_ack_gap.max(now.duration_since(last));
+        }
+        let micros = now.duration_since(at).as_micros().min(u32::MAX as u128) as u32;
         g.sent.drain(..=pos);
         if g.samples.len() < MAX_SAMPLES {
             g.samples.push(micros);
@@ -128,6 +135,7 @@ impl LatencyTracker {
         let mut s = std::mem::take(&mut g.samples);
         let mut d = std::mem::take(&mut g.decode_samples);
         let lost = std::mem::take(&mut g.lost);
+        let max_gap = std::mem::take(&mut g.max_ack_gap);
         let inflight = g.sent.len();
         drop(g);
 
@@ -138,13 +146,14 @@ impl LatencyTracker {
         };
         let total_p50 = pct(&s, 0.50);
         info!(
-            "Latency encode→ack: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)",
+            "Latency encode→ack: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)  max ACK gap {:.1}ms",
             total_p50,
             pct(&s, 0.95),
             pct(&s, 1.0),
             s.len(),
             inflight,
-            lost
+            lost,
+            max_gap.as_secs_f64() * 1000.0
         );
 
         if !d.is_empty() {
