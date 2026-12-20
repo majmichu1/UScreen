@@ -518,8 +518,28 @@ struct Webcams {
     tx: mpsc::UnboundedSender<(u64, u32)>,
 }
 
+/// A tablet whose cameras are being listed, in a task of its own: scrcpy's
+/// listing and `dumpsys media.camera` take seconds, during which the loop
+/// keeps answering readers, rotation, unplug and shutdown.
+struct Listing {
+    serial: String,
+    device: String,
+    task: tokio::task::JoinHandle<Vec<(Camera, String)>>,
+}
+
+/// The listing's result once it is done; never, while there is none.
+async fn listed(listing: &mut Option<Listing>) -> Vec<(Camera, String)> {
+    match listing {
+        Some(l) => (&mut l.task).await.unwrap_or_default(),
+        None => std::future::pending().await,
+    }
+}
+
 impl Webcams {
-    async fn plugged(&mut self, serial: String) {
+    /// The tablet `serial` names is there. The same tablet (back, or over
+    /// another transport) gets its webcams back at once; another one needs
+    /// its cameras listed first, which is returned for the caller to start.
+    async fn plugged(&mut self, serial: String) -> Option<Listing> {
         let device = getprop(&serial, "ro.serialno").await;
         if !device.is_empty() && self.device.as_deref() == Some(device.as_str()) {
             // The same tablet over another transport, or back while an app
@@ -536,12 +556,18 @@ impl Webcams {
                     feed.show(Still::Standby).await;
                 }
             }
-            return;
+            return None;
         }
         // Another tablet: the previous one's webcams go now.
         self.unplugged().await;
         self.remove_unused(true).await;
-        let webcams = tablet_webcams(&serial).await;
+        let listed_serial = serial.clone();
+        let task = tokio::spawn(async move { tablet_webcams(&listed_serial).await });
+        Some(Listing { serial, device, task })
+    }
+
+    /// Create the webcams of a tablet whose cameras have just been listed.
+    async fn add(&mut self, serial: String, device: String, webcams: Vec<(Camera, String)>) {
         if webcams.is_empty() {
             warn!("Webcams: no camera listed by the tablet (is scrcpy installed?)");
             return;
@@ -645,9 +671,10 @@ pub async fn run(
         rotation: 1,
         tx,
     };
+    let mut listing: Option<Listing> = None;
     let first = serial_rx.borrow_and_update().clone();
     if let Some(serial) = first {
-        cams.plugged(serial).await;
+        listing = cams.plugged(serial).await;
     }
     let mut tick = tokio::time::interval(TICK);
     loop {
@@ -658,13 +685,28 @@ pub async fn run(
                     break;
                 }
                 let now = serial_rx.borrow_and_update().clone();
+                // A listing for a tablet that is no longer the one named.
+                if listing.as_ref().is_some_and(|l| now.as_ref() != Some(&l.serial)) {
+                    if let Some(l) = listing.take() {
+                        l.task.abort();
+                    }
+                }
                 match now {
-                    Some(serial) if cams.serial.as_ref() != Some(&serial) => cams.plugged(serial).await,
+                    Some(serial) if cams.serial.as_ref() != Some(&serial)
+                        && listing.as_ref().map(|l| &l.serial) != Some(&serial) =>
+                    {
+                        listing = cams.plugged(serial).await;
+                    }
                     Some(_) => {}
                     None => {
                         info!("Webcams: tablet gone, waiting {}s for it to come back", UNPLUG_GRACE.as_secs());
                         cams.unplugged().await;
                     }
+                }
+            }
+            webcams = listed(&mut listing) => {
+                if let Some(l) = listing.take() {
+                    cams.add(l.serial, l.device, webcams).await;
                 }
             }
             Some((id, readers)) = readers_rx.recv() => {
@@ -700,6 +742,9 @@ pub async fn run(
         }
     }
     debug!("Webcams: stopping");
+    if let Some(l) = listing.take() {
+        l.task.abort();
+    }
     for feed in std::mem::take(&mut cams.feeds) {
         feed.close().await;
     }
