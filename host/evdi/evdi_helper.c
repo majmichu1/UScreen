@@ -1213,6 +1213,10 @@ static void run_event_loop(evdi_handle handle) {
         if (g_cursor_dirty && (now - g_cursor_publish_ms) >= request_period_ms) {
             g_cursor_publish_ms = now;
             g_cursor_dirty = 0;
+            /* Not a grab: left at the last grab's time, the writer would
+               count this as a capture up to a second old. 0 keeps it out of
+               the capture->fifo figures, like keepalives. */
+            g_grab_us = 0;
             publish_frame();
         }
 
@@ -1463,6 +1467,12 @@ int main(int argc, char *argv[]) {
 
     fprintf(stderr, "[evdi-helper] Connected. Capture at %d fps. Entering event loop.\n", g_fps);
     run_event_loop(handle);
+    /* Cursor events off before anything is torn down: evdi's cursor plane
+       update reads them without the painter lock, and evdi_disconnect()
+       clears the client before turning them off, so a cursor commit racing
+       the disconnect can dereference NULL in the kernel (DisplayLink/evdi
+       #612). This narrows that window on every stop; the fix is evdi's. */
+    evdi_enable_cursor_events(handle, false);
 
     g_running = 0;
     /* Wake the writer out of its condition wait so shutdown is immediate. */
