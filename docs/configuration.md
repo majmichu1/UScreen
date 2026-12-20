@@ -22,6 +22,7 @@ icon or CLI flags (flags win over the file). Restart the daemon, or press
 | `pen_only` | `false` | | Graphics-tablet mode: nothing is streamed, the pen and touch drive your own screen. Also switchable from the tablet. |
 | `pointer_handoff` | `true` | | Leave an ordinary cursor where the pen was lifted. `false` creates no such device; the mouse stays where it was. |
 | `follow_rotation` | `false` | | Turn the tablet's screen as the tablet turns, so the desktop stands up in portrait. Follows the tablet's auto-rotate setting; a locked rotation stays put. Works over USB and Wi-Fi. GNOME on Wayland only for now. |
+| `webcam` | `false` | | The tablet's cameras as webcams of this computer, one per lens (`Samsung SM-X700 — Front`, `— Back`, `— Wide`), listed in every app and turned on only while an app uses them. They follow the tablet's rotation. Works over USB and Wi-Fi. Like any webcam, any program on this computer that opens one turns the tablet's camera on. Needs scrcpy and v4l2loopback (see the README); `uscreen doctor` checks both. |
 | `max_tablets` | `1` | 1–4 | How many tablets at once, each its own screen. Needs that many EVDI devices (the installer sets them). |
 | `vaapi_device` | `""` | a render node | e.g. `/dev/dri/renderD129`. Empty picks the first node that really encodes a frame. |
 | `wifi_address` | `""` | `ip:port` | Set by `uscreen wifi`; the daemon reconnects to it when the cable is out. Empty disables it. |

@@ -159,6 +159,21 @@ settings from the computer.
   desktop as you turn the tablet, so the desktop stands up in portrait. It
   follows the tablet's own auto-rotate setting: locked rotation stays put.
   GNOME on Wayland only for now.
+- **Webcam** — `webcam = true` (or *Use the tablet's cameras as webcams* in
+  the GUI; off by default) gives each useful camera its own webcam, named
+  after the tablet (`Samsung SM-X700 — Front`, `— Back`, `— Wide`). A camera
+  turns on when an app opens its webcam and off when the last one closes it;
+  it follows the tablet's rotation; the webcams go when the tablet is
+  unplugged, and survive a move between USB and Wi-Fi. Like any webcam, any
+  program on this computer that opens one turns the tablet's camera on. Needs `scrcpy`, `v4l2loopback-dkms` and
+  `v4l2loopback-utils`, the module loaded without webcams of its own
+  (`sudo modprobe v4l2loopback devices=0`), and write access to
+  `/dev/v4l2loopback`, which the packages' udev rule gives the logged-in
+  user (from source, install `packaging/60-uscreen-v4l2loopback.rules`, or
+  join the `video` group); `uscreen doctor` checks all of it, versions
+  included (scrcpy 3.0, v4l2loopback 0.13 or newer).
+  Apps mirror your own preview, as with any webcam; what others receive is
+  not mirrored.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is

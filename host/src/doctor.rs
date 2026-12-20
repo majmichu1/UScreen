@@ -686,6 +686,79 @@ fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
+/// scrcpy 3.0 added `--capture-orientation`, which turns the camera image;
+/// camera capture itself came in 2.2.
+const SCRCPY_MIN: (u32, u32, u32) = (3, 0, 0);
+/// v4l2loopback 0.13.0 added /dev/v4l2loopback (devices created and removed
+/// at run time), the client-usage event and `v4l2loopback-ctl list`.
+const V4L2LOOPBACK_MIN: (u32, u32, u32) = (0, 13, 0);
+
+/// The first `1.2.3` (or `v1.2.3`) in a version line, as (1, 2, 3):
+/// `scrcpy 3.3.4 <https://…>`, `v4l2loopback-ctl v0.15.3`, or the bare
+/// `0.15.3` of /sys/module/v4l2loopback/version.
+fn first_version(text: &str) -> Option<(u32, u32, u32)> {
+    text.split_whitespace().find_map(|word| {
+        let v = word.strip_prefix('v').unwrap_or(word);
+        let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+        Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+    })
+}
+
+fn version_text((a, b, c): (u32, u32, u32)) -> String {
+    format!("{a}.{b}.{c}")
+}
+
+/// One line per tool: found and recent enough, too old, or missing.
+fn check_tool_version(r: &mut Report, tool: &str, found: Option<(u32, u32, u32)>, min: (u32, u32, u32)) {
+    match found {
+        Some(v) if v >= min => r.line(Level::Ok, tool, &version_text(v)),
+        Some(v) => {
+            r.line(
+                Level::Fail,
+                tool,
+                &format!("{} is too old, the webcam needs {} or newer", version_text(v), version_text(min)),
+            );
+            r.hint(&format!("update {tool} with your package manager"));
+        }
+        None => r.line(Level::Warn, tool, "version could not be read"),
+    }
+}
+
+/// The tablet's cameras as webcams need scrcpy, v4l2loopback loaded, and the
+/// right to create devices through its control node.
+async fn check_webcam(r: &mut Report, cfg: &FileConfig) {
+    if !cfg.webcam {
+        r.line(Level::Ok, "webcam", "off (webcam = false)");
+        return;
+    }
+    for tool in ["scrcpy", "v4l2loopback-ctl"] {
+        if !command_exists(tool) {
+            r.line(Level::Fail, tool, "not installed — the tablet's cameras cannot become webcams");
+            r.hint("install scrcpy, v4l2loopback (DKMS) and its utilities with your package manager");
+            continue;
+        }
+        let (found, min) = match tool {
+            "scrcpy" => (output_of("scrcpy", &["--version"]).await, SCRCPY_MIN),
+            _ => (output_of("v4l2loopback-ctl", &["--version"]).await, V4L2LOOPBACK_MIN),
+        };
+        check_tool_version(r, tool, found.as_deref().and_then(first_version), min);
+    }
+    let Ok(module) = std::fs::read_to_string("/sys/module/v4l2loopback/version") else {
+        r.line(Level::Fail, "v4l2loopback", "module not loaded");
+        r.hint("sudo modprobe v4l2loopback devices=0 (devices=0: no webcam of its own, UScreen creates them)");
+        return;
+    };
+    check_tool_version(r, "v4l2loopback module", first_version(&module), V4L2LOOPBACK_MIN);
+    let control = std::path::Path::new("/dev/v4l2loopback");
+    if std::fs::OpenOptions::new().read(true).write(true).open(control).is_ok() {
+        r.line(Level::Ok, "v4l2loopback", "loaded, webcams can be created");
+    } else {
+        r.line(Level::Fail, "v4l2loopback", "/dev/v4l2loopback is not writable for you");
+        r.hint("the packages' udev rule (60-uscreen-v4l2loopback.rules) hands it to the logged-in user; \
+                without it, join the `video` group and log in again");
+    }
+}
+
 /// Whether plugging the cable in is actually enough on its own.
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
@@ -966,6 +1039,9 @@ pub async fn run() -> Result<()> {
     check_osk(&mut r).await;
     check_rotation(&mut r, &cfg);
 
+    section("Webcam");
+    check_webcam(&mut r, &cfg).await;
+
     section("Colour");
     check_colour(&mut r).await;
 
@@ -1026,6 +1102,18 @@ mod tests {
         assert_eq!(kwin_version("kwin 6.8"), Some((6, 8, 0)));
         assert_eq!(kwin_version(""), None);
         assert_eq!(kwin_version("kwin"), None);
+    }
+
+    #[test]
+    fn reads_the_webcam_tools_versions() {
+        assert_eq!(first_version("scrcpy 3.3.4 <https://github.com/Genymobile/scrcpy>"), Some((3, 3, 4)));
+        assert_eq!(first_version("v4l2loopback-ctl v0.15.3\nv4l2loopback sysfs v0.15.3"), Some((0, 15, 3)));
+        assert_eq!(first_version("0.15.3\n"), Some((0, 15, 3)));
+        assert_eq!(first_version("scrcpy 2.7"), Some((2, 7, 0)));
+        assert_eq!(first_version("no version here"), None);
+        assert!(first_version("scrcpy 2.7").unwrap() < SCRCPY_MIN);
+        assert!(first_version("v0.12.7").unwrap() < V4L2LOOPBACK_MIN);
+        assert!(first_version("v0.13.0").unwrap() >= V4L2LOOPBACK_MIN);
     }
 
     #[test]

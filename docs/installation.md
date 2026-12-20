@@ -85,6 +85,10 @@ Checked on each of them, not from memory:
 | openSUSE | `ffmpeg` | `android-tools` | `evdi` |
 | Bazzite / Nobara | in the image | `android-tools` | in the image |
 
+For the optional webcam (`webcam = true`): `scrcpy`, `v4l2loopback-dkms` and
+`v4l2loopback-utils` (`v4l2loopback-ctl`), set up as the README's *Webcam*
+item says.
+
 The helper ships with its own copy of libevdi (LGPL-2.1, unmodified, found
 through an `$ORIGIN` rpath), so no distribution needs a libevdi package.
 
