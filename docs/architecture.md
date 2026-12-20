@@ -11,18 +11,15 @@
    cycle at the target frame rate, converts BGRA to NV12 (BT.709, limited
    range) and writes whole frames into a FIFO in the per-user runtime
    directory. Only rows the compositor reported as damaged are converted.
-3. **Encode.** `ffmpeg` (or libavcodec in-process) encodes with NVENC, VAAPI or
-   libx264 in constant-quality mode with no B-frames or lookahead. At the target
-   frame rate, the FFmpeg CLI schedules one keyframe per second. On an idle
-   desktop, the interval can be longer. Only the optional `inproc-encoder`
-   can generate a keyframe on demand. The ffmpeg child writes AVI to its pipe
-   because each chunk states its size. Raw Annex B would hold a frame until
-   a later one arrives, and frames only exist when the screen changes.
-4. **Stream.** A TCP server on loopback sends length-prefixed Annex B access
-   units. `adb reverse` carries the port to the tablet over USB. When a single
-   client falls behind, the host pauses reading from the FFmpeg CLI to help
-   prevent queue overflow. After an overflow, the server resumes at the newest
-   queued keyframe. If none remains, it waits for the next keyframe.
+3. **Encode.** The host uses NVENC, VAAPI or libx264 in constant-quality mode
+   without B-frames or lookahead. By default, `ffmpeg` writes each encoded
+   frame to a pipe as an AVI chunk. The chunk size lets the host forward the
+   frame without waiting for the next one. Only the optional `inproc-encoder`
+   can generate keyframes on demand.
+4. **Stream.** The host sends length-prefixed Annex B access units over a
+   loopback TCP connection. `adb reverse` forwards the stream to the tablet
+   over USB. If the only connected client falls behind, the host briefly
+   pauses reads from `ffmpeg` to help prevent queue overflow.
 5. **Decode.** The Android app feeds the stream to a MediaCodec hardware
    decoder rendering straight to a SurfaceView, low-latency mode where the
    device offers it.
