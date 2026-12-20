@@ -13,8 +13,10 @@ Requires:       ffmpeg android-tools
 # Requires: the package must still install on Fedora, where evdi is built from
 # source.
 Recommends:     evdi
-# The tablet's cameras as webcams (`webcam = true`), off by default.
-Recommends:     scrcpy v4l2loopback
+# The tablet's cameras as webcams (`webcam = true`), off by default. Suggests,
+# not Recommends: dnf installs Recommends by default, which would build a DKMS
+# module (and ask for a Secure Boot key) on every install.
+Suggests:       scrcpy v4l2loopback
 
 %description
 Turns an Android tablet into a low-latency second monitor for a KDE Wayland
