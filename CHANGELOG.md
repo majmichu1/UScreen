@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## 1.2.22 — 2026-12-20
+
+- `uscreen doctor` now compares the version of the app on the tablet with the host and warns when they differ. An old host with a newer app does not understand its messages, which showed up as a laggy pen.
+
 ## 1.2.21 — 2026-12-19
 
 - New `follow_rotation` setting (off by default, GNOME on Wayland only): the tablet's screen turns with the tablet when its auto-rotate is on ([#93](https://github.com/majmichu1/UScreen/pull/93) by ferhatte10).

@@ -437,10 +437,41 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
     if let Some(out) = output_of("adb", &pm_args).await {
         if out.contains("com.uscreen") {
             r.line(Level::Ok, "tablet app", "installed");
+            let mut dump_args: Vec<&str> = dev_args.iter().map(|s| s.as_str()).collect();
+            dump_args.extend_from_slice(&["shell", "dumpsys", "package", "com.uscreen"]);
+            if let Some(dump) = output_of("adb", &dump_args).await {
+                if let Some(app) = app_version_from_dumpsys(&dump) {
+                    check_versions_match(r, &app, env!("CARGO_PKG_VERSION"));
+                }
+            }
         } else {
             r.line(Level::Fail, "tablet app", "com.uscreen not installed");
             r.hint("adb install android/app/build/outputs/apk/debug/app-debug.apk");
         }
+    }
+}
+
+/// `versionName` of the installed app, from `dumpsys package com.uscreen`.
+fn app_version_from_dumpsys(dump: &str) -> Option<String> {
+    dump.lines()
+        .find_map(|l| l.trim().strip_prefix("versionName="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// The app and the host are versioned as one: a host older than the app
+/// does not understand its newer messages (an old host once logged
+/// "unknown variant" for every one and the pen lagged badly).
+fn check_versions_match(r: &mut Report, app: &str, host: &str) {
+    if app == host {
+        r.line(Level::Ok, "app version", &format!("{} (matches the host)", app));
+    } else {
+        r.line(
+            Level::Warn,
+            "app version",
+            &format!("tablet app {} but host {}", app, host),
+        );
+        r.hint("update the Linux side and the APK together: https://github.com/majmichu1/UScreen/releases/latest");
     }
 }
 
@@ -1005,5 +1036,18 @@ mod tests {
         assert_eq!(recommended_hevc_encoder("h264_nvenc", true), "hevc_nvenc");
         assert_eq!(recommended_hevc_encoder("libx264", false), "hevc_vaapi");
         assert_eq!(recommended_hevc_encoder("libx264", true), "hevc_nvenc");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_version_name_from_dumpsys() {
+        let dump = "Packages:\n  Package [com.uscreen] (abc):\n    versionCode=29 minSdk=27 targetSdk=34\n    versionName=1.2.20\n    splits=[base]\n";
+        assert_eq!(app_version_from_dumpsys(dump).as_deref(), Some("1.2.20"));
+        assert_eq!(app_version_from_dumpsys("nothing here"), None);
+        assert_eq!(app_version_from_dumpsys("versionName=\n"), None);
     }
 }

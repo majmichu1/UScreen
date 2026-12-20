@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "uscreen"
-version = "1.2.21"
+version = "1.2.22"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "uscreen-gui"
-version = "1.2.21"
+version = "1.2.22"
 dependencies = [
  "eframe",
  "serde",
