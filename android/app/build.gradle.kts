@@ -20,8 +20,8 @@ android {
         applicationId = "com.uscreen"
         minSdk = 27
         targetSdk = 34
-        versionCode = 29
-        versionName = "1.2.20"
+        versionCode = 30
+        versionName = "1.2.21"
     }
 
     if (keystoreProps.isNotEmpty()) {
