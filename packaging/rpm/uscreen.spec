@@ -13,6 +13,10 @@ Requires:       ffmpeg android-tools
 # Requires: the package must still install on Fedora, where evdi is built from
 # source.
 Recommends:     evdi
+# The tablet's cameras as webcams (`webcam = true`), off by default. Suggests,
+# not Recommends: dnf installs Recommends by default, which would build a DKMS
+# module (and ask for a Secure Boot key) on every install.
+Suggests:       scrcpy v4l2loopback
 
 %description
 Turns an Android tablet into a low-latency second monitor for a KDE Wayland
@@ -35,6 +39,7 @@ install -Dm644 packaging/uscreen.service %{buildroot}%{_userunitdir}/uscreen.ser
 install -Dm644 packaging/uscreen-evdi.conf    %{buildroot}%{_modprobedir}/uscreen-evdi.conf
 install -Dm644 packaging/uscreen-modules.conf %{buildroot}%{_modulesloaddir}/uscreen.conf
 install -Dm644 packaging/60-uscreen-uinput.rules %{buildroot}%{_udevrulesdir}/60-uscreen-uinput.rules
+install -Dm644 packaging/60-uscreen-v4l2loopback.rules %{buildroot}%{_udevrulesdir}/60-uscreen-v4l2loopback.rules
 
 %post
 # initial_device_count is only read when evdi loads. Reload it so a device
@@ -52,6 +57,7 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t 
 modprobe uinput 2>/dev/null || true
 udevadm control --reload 2>/dev/null || true
 udevadm trigger --name-match=uinput 2>/dev/null || true
+udevadm trigger --name-match=v4l2loopback 2>/dev/null || true
 
 %files
 %{_bindir}/uscreen
@@ -66,3 +72,4 @@ udevadm trigger --name-match=uinput 2>/dev/null || true
 %{_modprobedir}/uscreen-evdi.conf
 %{_modulesloaddir}/uscreen.conf
 %{_udevrulesdir}/60-uscreen-uinput.rules
+%{_udevrulesdir}/60-uscreen-v4l2loopback.rules

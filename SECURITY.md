@@ -29,6 +29,7 @@ unprivileged user; nothing else is touched.
 | `/etc/modprobe.d/uscreen-evdi.conf` — `options evdi initial_device_count=2` | two EVDI virtual-display devices exist from boot; creating them later needs root |
 | `/etc/modules-load.d/uscreen.conf` — `evdi`, `uinput` | load both modules at boot |
 | `/usr/lib/udev/rules.d/60-uscreen-uinput.rules` (or `/etc/udev/rules.d/`) | opens `/dev/uinput` to the logged-in seat user via `uaccess`, the same mechanism the desktop uses for keyboards |
+| `/usr/lib/udev/rules.d/60-uscreen-v4l2loopback.rules` (or `/etc/udev/rules.d/`) | opens `/dev/v4l2loopback`, v4l2loopback's control node, to the logged-in seat user via `uaccess`, for the optional webcam (`webcam = true`); does nothing unless you install and load v4l2loopback |
 | a systemd **user** unit `uscreen.service` | optional autostart with your session; never a system service, never root |
 
 The daemon itself never runs as root and needs no capabilities.
@@ -43,7 +44,7 @@ sudo apt remove uscreen      # or: sudo dnf remove uscreen / sudo zypper rm uscr
 rm -f ~/.local/bin/uscreen ~/.local/bin/uscreen-gui ~/.local/bin/evdi_helper ~/.local/bin/libevdi.so.1*
 rm -f ~/.config/systemd/user/uscreen.service ~/.local/share/applications/uscreen.desktop
 # system changes (both kinds of install):
-sudo rm -f /etc/modprobe.d/uscreen-evdi.conf /etc/modules-load.d/uscreen.conf /etc/udev/rules.d/60-uscreen-uinput.rules
+sudo rm -f /etc/modprobe.d/uscreen-evdi.conf /etc/modules-load.d/uscreen.conf /etc/udev/rules.d/60-uscreen-uinput.rules /etc/udev/rules.d/60-uscreen-v4l2loopback.rules
 # your settings and logs:
 rm -rf ~/.config/uscreen ~/.local/share/uscreen
 ```

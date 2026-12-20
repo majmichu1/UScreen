@@ -207,6 +207,16 @@ system_setup() {
             warn "packaging/60-uscreen-uinput.rules not found — /dev/uinput may stay root-only"
         fi
     fi
+    # v4l2loopback's control node is root:video. The optional webcam
+    # (webcam = true) creates its devices through it; this opens it to the
+    # seat user the same way. It does nothing while v4l2loopback is not loaded.
+    if [ ! -e /etc/udev/rules.d/60-uscreen-v4l2loopback.rules ] && [ ! -e /usr/lib/udev/rules.d/60-uscreen-v4l2loopback.rules ]; then
+        if [ -f "$PROJECT_DIR/packaging/60-uscreen-v4l2loopback.rules" ]; then
+            sudo install -Dm644 "$PROJECT_DIR/packaging/60-uscreen-v4l2loopback.rules" /etc/udev/rules.d/60-uscreen-v4l2loopback.rules
+            sudo udevadm control --reload 2>/dev/null || true
+            sudo udevadm trigger --name-match=v4l2loopback 2>/dev/null || true
+        fi
+    fi
 
     # initial_device_count is only read when the module loads, so writing the
     # modprobe.d file does nothing to a module that is already resident. That
