@@ -501,12 +501,12 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // How the tablet is held, and its screen turned to match, per its
     // auto-rotate setting. Follows whichever tablet the adb monitor names.
     let (orientation_tx, orientation_rx) = watch::channel(None::<rotation::Orientation>);
-    let orientation_handle = file_cfg.follow_rotation.then(|| {
+    let orientation_handle = (file_cfg.follow_rotation && gnome::active()).then(|| {
         let serial_rx = serial_rx.clone();
         let shutdown_rx = shutdown_tx.subscribe();
         tokio::spawn(async move { rotation::watch(serial_rx, shutdown_rx, orientation_tx).await })
     });
-    let rotation_handle = file_cfg.follow_rotation.then(|| {
+    let rotation_handle = (file_cfg.follow_rotation && gnome::active()).then(|| {
         tokio::spawn(async move { rotation::follow_screen(orientation_rx).await })
     });
 

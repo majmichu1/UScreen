@@ -644,7 +644,6 @@ async fn check_osk(r: &mut Report) {
     }
 }
 
-/// Whether plugging the cable in is actually enough on its own.
 /// The screen turns with the tablet only where the output can be turned.
 fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     if !cfg.follow_rotation {
@@ -656,6 +655,7 @@ fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
+/// Whether plugging the cable in is actually enough on its own.
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
         Some(v) if v.trim() == "enabled" => {

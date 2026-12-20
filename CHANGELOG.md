@@ -5,6 +5,8 @@ Full notes for each version are on the
 
 ## Unreleased
 
+- New `follow_rotation` setting (off by default, GNOME on Wayland only): the tablet's screen turns with the tablet when its auto-rotate is on ([#93](https://github.com/majmichu1/UScreen/pull/93) by ferhatte10).
+
 - The tray icon no longer opens another settings window on every click while one is already open ([#86](https://github.com/majmichu1/UScreen/issues/86)).
 
 - "Enable virtual display" in the settings window now shows why it failed, right under the button, and no longer ignores a failing `modprobe evdi` (for example Secure Boot refusing the module) ([#92](https://github.com/majmichu1/UScreen/issues/92), reported by karsterr).
