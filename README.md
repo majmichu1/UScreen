@@ -154,6 +154,11 @@ settings from the computer.
   an ordinary cursor where the pen was lifted.
 - **Orientation** — in the tablet's ⚙ sheet: rotate automatically with the
   tilt sensor, or pin *camera up* / *camera down*.
+- **Portrait** — `follow_rotation = true` (or *Turn the tablet's screen with
+  the tablet* in the GUI; off by default) turns the tablet's screen on the
+  desktop as you turn the tablet, so the desktop stands up in portrait. It
+  follows the tablet's own auto-rotate setting: locked rotation stays put.
+  GNOME on Wayland only for now.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is

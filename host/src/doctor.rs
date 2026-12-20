@@ -645,6 +645,17 @@ async fn check_osk(r: &mut Report) {
 }
 
 /// Whether plugging the cable in is actually enough on its own.
+/// The screen turns with the tablet only where the output can be turned.
+fn check_rotation(r: &mut Report, cfg: &FileConfig) {
+    if !cfg.follow_rotation {
+        r.line(Level::Ok, "screen rotation", "off (follow_rotation = false)");
+    } else if crate::gnome::active() {
+        r.line(Level::Ok, "screen rotation", "follows the tablet's auto-rotate setting");
+    } else {
+        r.line(Level::Warn, "screen rotation", "GNOME on Wayland only for now — the screen stays landscape here");
+    }
+}
+
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
         Some(v) if v.trim() == "enabled" => {
@@ -922,6 +933,7 @@ pub async fn run() -> Result<()> {
 
     section("Desktop");
     check_osk(&mut r).await;
+    check_rotation(&mut r, &cfg);
 
     section("Colour");
     check_colour(&mut r).await;
