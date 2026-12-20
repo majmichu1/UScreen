@@ -1,3 +1,4 @@
+mod audio;
 #[cfg(not(feature = "inproc-encoder"))]
 mod avi;
 mod capture;
@@ -486,6 +487,29 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         }
     });
 
+    // The computer's sound on the tablet. A channel like the mode: the tray
+    // switches it while the daemon runs, and that choice is written back.
+    let (audio_tx, _) = watch::channel(file_cfg.audio);
+    let audio_host = audio::tablet_host(&file_cfg.wifi_address).map(str::to_owned);
+    if file_cfg.audio && audio_host.is_none() {
+        warn!("audio is on but there is no wifi_address: sound needs the tablet's network address. Run `uscreen wifi`.");
+    }
+    let audio_handle = audio_host.clone().map(|host| {
+        let (on_rx, tablet_rx) = (audio_tx.subscribe(), tablet_tx.subscribe());
+        tokio::spawn(async move { audio::run(on_rx, tablet_rx, host).await })
+    });
+    let mut audio_rx_save = audio_tx.subscribe();
+    let audio_save_handle = tokio::spawn(async move {
+        while audio_rx_save.changed().await.is_ok() {
+            let audio = *audio_rx_save.borrow();
+            let mut cfg = config::FileConfig::load();
+            cfg.audio = audio;
+            if let Err(e) = cfg.save() {
+                warn!("Failed to persist the sound setting: {}", e);
+            }
+        }
+    });
+
     // The daemon's only face on the desktop. It follows the same channels the
     // rest of the daemon does, so it cannot drift out of step with what is
     // actually running.
@@ -512,8 +536,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     let tray_mode_tx = mode_tx.clone();
     let tray_shutdown_tx = shutdown_tx.clone();
+    let tray_audio_tx = audio_host.is_some().then(|| audio_tx.clone());
     let tray_handle = tokio::spawn(async move {
-        tray::run(tray_mode_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
+        tray::run(tray_mode_tx, tray_audio_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
     });
 
     // Plug-and-play: watch for the tablet over ADB, set up port forwarding
@@ -600,8 +625,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     adb_handle.abort();
     save_handle.abort();
     mode_save_handle.abort();
+    audio_save_handle.abort();
     tray_handle.abort();
-    for h in [orientation_handle, rotation_handle].into_iter().flatten() {
+    // Aborting the sound task drops its pipewire child, which kills it.
+    for h in [orientation_handle, rotation_handle, audio_handle].into_iter().flatten() {
         h.abort();
     }
     if let Some(h) = update_handle {

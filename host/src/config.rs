@@ -166,6 +166,12 @@ pub struct FileConfig {
     /// own auto-rotate setting (locked rotation stays put). GNOME on Wayland
     /// only for now; elsewhere it does nothing.
     pub follow_rotation: bool,
+    /// Play this computer's sound on the tablet: an extra sound output,
+    /// "Tablet (UScreen)", that exists while a tablet is attached. Sent with
+    /// PipeWire's Roc module to the Roc Droid app on the tablet, over the
+    /// network even when the picture goes over the cable, so it needs
+    /// `wifi_address`. Also switchable from the tray.
+    pub audio: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,
     pub video_port: u16,
@@ -196,6 +202,7 @@ impl Default for FileConfig {
             tablets: std::collections::HashMap::new(),
             pointer_handoff: true,
             follow_rotation: false,
+            audio: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,

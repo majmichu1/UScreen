@@ -37,6 +37,9 @@ fn pixmap(rgba: &[u8]) -> ksni::Icon {
 
 struct UScreenTray {
     pen_only: bool,
+    audio: bool,
+    /// `None` without a network address for the tablet: sound cannot be sent.
+    audio_tx: Option<watch::Sender<bool>>,
     tablet_present: bool,
     /// Newer release, when the daily check found one.
     update: Option<String>,
@@ -142,6 +145,23 @@ impl Tray for UScreenTray {
                 ..Default::default()
             }
             .into(),
+            CheckmarkItem {
+                label: if self.audio_tx.is_some() {
+                    "Sound on the tablet".into()
+                } else {
+                    "Sound on the tablet (needs `uscreen wifi`)".into()
+                },
+                enabled: self.audio_tx.is_some(),
+                checked: self.audio,
+                // Same rule as the mode above: the channel is the truth.
+                activate: Box::new(|t: &mut Self| {
+                    if let Some(tx) = &t.audio_tx {
+                        let _ = tx.send(!t.audio);
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Settings…".into(),
@@ -231,14 +251,18 @@ fn open_settings() {
 /// with no tray is a perfectly ordinary thing to run on.
 pub async fn run(
     mode_tx: watch::Sender<bool>,
+    audio_tx: Option<watch::Sender<bool>>,
     mut tablet_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     mut update_rx: watch::Receiver<crate::update::Available>,
 ) {
     let mut mode_rx = mode_tx.subscribe();
+    let mut audio_rx = audio_tx.as_ref().map(|tx| tx.subscribe());
 
     let tray = UScreenTray {
         pen_only: *mode_rx.borrow_and_update(),
+        audio: audio_rx.as_mut().is_some_and(|rx| *rx.borrow_and_update()),
+        audio_tx,
         tablet_present: *tablet_rx.borrow_and_update(),
         update: update_rx.borrow_and_update().clone(),
         mode_tx,
@@ -265,6 +289,11 @@ pub async fn run(
                 if r.is_err() { break; }
                 let pen_only = *mode_rx.borrow();
                 handle.update(move |t: &mut UScreenTray| t.pen_only = pen_only).await;
+            }
+            r = async { audio_rx.as_mut().unwrap().changed().await }, if audio_rx.is_some() => {
+                if r.is_err() { break; }
+                let audio = *audio_rx.as_ref().unwrap().borrow();
+                handle.update(move |t: &mut UScreenTray| t.audio = audio).await;
             }
             r = tablet_rx.changed() => {
                 if r.is_err() { break; }
