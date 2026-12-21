@@ -1015,8 +1015,8 @@ impl eframe::App for App {
                         .on_hover_text(
                             "Adds a sound output, \"Tablet (UScreen)\", while a tablet is attached. \
                              Needs the Roc Droid app on the tablet (set to receive), PipeWire's Roc \
-                             module here, and the tablet's Wi-Fi address from `uscreen wifi`: sound \
-                             goes over the network even with the cable in. Also in the tray menu.",
+                             module here, and the tablet on the same Wi-Fi network: sound goes over \
+                             the network even with the cable in. Also in the tray menu.",
                         );
                         let mut auto = status.autostart;
                         if ui

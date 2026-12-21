@@ -166,8 +166,10 @@ settings from the computer.
   PipeWire's Roc module, so it needs PipeWire with that module on the
   computer (`pipewire-roc` on Arch, `pipewire-module-roc` on Fedora), the
   [Roc Droid](https://github.com/roc-streaming/roc-droid) app on the tablet
-  set to receive, and the tablet's network address from `uscreen wifi`:
-  sound goes over Wi-Fi even when the picture goes over the cable.
+  set to receive, and the tablet on the same network: sound goes over Wi-Fi
+  even when the picture goes over the cable. The daemon asks the tablet for
+  its address each time it attaches, so a new address from the router is
+  followed by itself.
   `uscreen doctor` checks these.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference

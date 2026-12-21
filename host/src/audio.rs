@@ -11,8 +11,10 @@
 //! process is: with no tablet there is no dead output left to send sound into.
 //!
 //! Roc is UDP and `adb reverse` forwards TCP only, so the sound needs the
-//! tablet's network address (`wifi_address`) even while the picture goes over
-//! the cable.
+//! tablet's network address even while the picture goes over the cable. The
+//! tablet is asked for it over adb each time it attaches, so a new address
+//! from DHCP is picked up without touching the config; `wifi_address` is only
+//! the fallback when the tablet cannot be asked.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -93,34 +95,84 @@ fn start(conf: &Path, host: &str) -> Option<Child> {
     }
 }
 
+/// The tablet's address right now: asked over adb, else the host part of
+/// `wifi_address`.
+async fn resolve_host(serial: &str, fallback: Option<&str>) -> Option<String> {
+    if let Some(ip) = crate::tablet_ip(serial).await {
+        return Some(ip);
+    }
+    let host = fallback?;
+    warn!("Sound on the tablet: could not ask {} for its address, using {} from wifi_address", serial, host);
+    Some(host.to_owned())
+}
+
 /// Keep the output there exactly while the setting is on and a tablet is
-/// attached. `on_rx` is the setting, switchable from the tray while running.
-pub async fn run(mut on_rx: watch::Receiver<bool>, mut tablet_rx: watch::Receiver<bool>, host: String) {
+/// attached. `on_rx` is the setting, switchable from the tray while running;
+/// `serial_rx` names the attached tablet. `fallback` is the host part of
+/// `wifi_address`.
+pub async fn run(
+    mut on_rx: watch::Receiver<bool>,
+    mut serial_rx: watch::Receiver<Option<String>>,
+    fallback: Option<String>,
+) {
     let conf = crate::runtime::runtime_dir().join("audio.conf");
     let mut sink: Option<(Child, Instant)> = None;
+    // Where the sound goes, looked up again whenever the tablet changes.
+    let mut host: Option<String> = None;
+    let mut host_stale = true;
     // Set when a start failed outright. Cleared by the next change of the
     // setting or of the tablet, so a broken setup is tried once per change
     // instead of every few seconds forever.
     let mut failed = false;
     loop {
-        let want = *on_rx.borrow_and_update() && *tablet_rx.borrow_and_update();
-        if !want {
+        let on = *on_rx.borrow_and_update();
+        let serial = serial_rx.borrow_and_update().clone();
+        let Some(serial) = serial.filter(|_| on) else {
             if let Some((mut child, _)) = sink.take() {
                 let _ = child.kill().await;
                 info!("Sound on the tablet: output removed");
             }
-        } else if sink.is_none() && !failed {
-            sink = start(&conf, &host).map(|child| (child, Instant::now()));
-            failed = sink.is_none();
+            host_stale = true;
+            tokio::select! {
+                r = on_rx.changed() => if r.is_err() { break },
+                r = serial_rx.changed() => if r.is_err() { break },
+            }
+            failed = false;
+            continue;
+        };
+        if host_stale {
+            host_stale = false;
+            let new_host = resolve_host(&serial, fallback.as_deref()).await;
+            if new_host != host {
+                // The tablet came back with another address: send there.
+                if let Some((mut child, _)) = sink.take() {
+                    let _ = child.kill().await;
+                }
+                host = new_host;
+            }
+            if host.is_none() {
+                warn!(
+                    "Sound on the tablet: {} has no network address. Sound goes over Wi-Fi \
+                     even with the cable in; connect the tablet to the same network.",
+                    serial
+                );
+            }
+        }
+        if sink.is_none() && !failed {
+            if let Some(h) = &host {
+                sink = start(&conf, h).map(|child| (child, Instant::now()));
+                failed = sink.is_none();
+            }
         }
         tokio::select! {
             r = on_rx.changed() => {
                 if r.is_err() { break; }
                 failed = false;
             }
-            r = tablet_rx.changed() => {
+            r = serial_rx.changed() => {
                 if r.is_err() { break; }
                 failed = false;
+                host_stale = true;
             }
             status = async { sink.as_mut().unwrap().0.wait().await }, if sink.is_some() => {
                 let (_, started) = sink.take().unwrap();

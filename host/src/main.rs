@@ -490,14 +490,11 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // The computer's sound on the tablet. A channel like the mode: the tray
     // switches it while the daemon runs, and that choice is written back.
     let (audio_tx, _) = watch::channel(file_cfg.audio);
-    let audio_host = audio::tablet_host(&file_cfg.wifi_address).map(str::to_owned);
-    if file_cfg.audio && audio_host.is_none() {
-        warn!("audio is on but there is no wifi_address: sound needs the tablet's network address. Run `uscreen wifi`.");
-    }
-    let audio_handle = audio_host.clone().map(|host| {
-        let (on_rx, tablet_rx) = (audio_tx.subscribe(), tablet_tx.subscribe());
-        tokio::spawn(async move { audio::run(on_rx, tablet_rx, host).await })
-    });
+    let audio_handle = {
+        let (on_rx, serial_rx) = (audio_tx.subscribe(), serial_rx.clone());
+        let fallback = audio::tablet_host(&file_cfg.wifi_address).map(str::to_owned);
+        Some(tokio::spawn(async move { audio::run(on_rx, serial_rx, fallback).await }))
+    };
     let mut audio_rx_save = audio_tx.subscribe();
     let audio_save_handle = tokio::spawn(async move {
         while audio_rx_save.changed().await.is_ok() {
@@ -536,7 +533,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     let tray_mode_tx = mode_tx.clone();
     let tray_shutdown_tx = shutdown_tx.clone();
-    let tray_audio_tx = audio_host.is_some().then(|| audio_tx.clone());
+    let tray_audio_tx = audio_tx.clone();
     let tray_handle = tokio::spawn(async move {
         tray::run(tray_mode_tx, tray_audio_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
     });
@@ -1372,7 +1369,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
 }
 
 /// The tablet's own address on the wireless network.
-async fn tablet_ip(serial: &str) -> Option<String> {
+pub(crate) async fn tablet_ip(serial: &str) -> Option<String> {
     // `ip route` is present on every Android that adb can reach, and the
     // route to the default gateway carries the source address we want.
     // Asked for wlan0 first, since a tablet on USB may also have a tethering

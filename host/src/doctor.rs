@@ -700,11 +700,6 @@ fn check_audio(r: &mut Report, cfg: &FileConfig) {
         r.line(Level::Ok, "sound on the tablet", "off (audio = false)");
         return;
     }
-    let Some(host) = crate::audio::tablet_host(&cfg.wifi_address) else {
-        r.line(Level::Fail, "sound on the tablet", "on, but there is no wifi_address to send it to");
-        r.hint("sound goes over the network even with the cable in: run `uscreen wifi`");
-        return;
-    };
     if !command_exists("pipewire") {
         r.line(Level::Fail, "sound on the tablet", "on, but `pipewire` is not installed");
         return;
@@ -713,7 +708,7 @@ fn check_audio(r: &mut Report, cfg: &FileConfig) {
         .iter()
         .any(|d| std::path::Path::new(d).join("libpipewire-module-roc-sink.so").exists());
     if module {
-        r.line(Level::Ok, "sound on the tablet", &format!("output \"Tablet (UScreen)\" sends to {}", host));
+        r.line(Level::Ok, "sound on the tablet", "output \"Tablet (UScreen)\" sends to the tablet's address on the network");
     } else {
         r.line(Level::Warn, "sound on the tablet", "PipeWire's Roc module was not found");
         r.hint("install it: pipewire-roc (Arch), pipewire-module-roc (Fedora); on Debian and Ubuntu it is part of libpipewire-0.3-modules");
