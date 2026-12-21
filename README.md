@@ -159,6 +159,18 @@ settings from the computer.
   desktop as you turn the tablet, so the desktop stands up in portrait. It
   follows the tablet's own auto-rotate setting: locked rotation stays put.
   GNOME on Wayland only for now.
+- **Sound** — `audio = true` (or *Play this computer's sound on the tablet* in
+  the GUI, or *Sound on the tablet* in the tray menu; off by default) adds a
+  sound output, "Tablet (UScreen)", while a tablet is attached. Pick it in
+  your desktop's sound settings like any other output. It is sent with
+  PipeWire's Roc module, so it needs PipeWire with that module on the
+  computer (`pipewire-roc` on Arch, `pipewire-module-roc` on Fedora), the
+  [Roc Droid](https://github.com/roc-streaming/roc-droid) app on the tablet
+  set to receive, and the tablet on the same network: sound goes over Wi-Fi
+  even when the picture goes over the cable. The daemon asks the tablet for
+  its address each time it attaches, so a new address from the router is
+  followed by itself.
+  `uscreen doctor` checks these.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is

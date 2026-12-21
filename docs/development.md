@@ -51,6 +51,7 @@ host/              Rust daemon
   src/runtime.rs     per-user runtime dir: FIFO, session token
   src/latency.rs     end-to-end latency measurement
   src/tray.rs        StatusNotifierItem tray icon
+  src/audio.rs       sound on the tablet: a PipeWire Roc sink in a client process
   src/update.rs      release check (report only)
   src/doctor.rs      `uscreen doctor`
   src/osk.rs         KDE on-screen keyboard suppression over D-Bus

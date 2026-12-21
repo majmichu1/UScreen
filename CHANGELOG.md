@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Unreleased
+
+- New `audio` setting (off by default): the computer's sound on the tablet. While a tablet is attached there is an extra sound output, "Tablet (UScreen)", sent with PipeWire's Roc module to the Roc Droid app on the tablet. The tablet's address is asked over adb each time it attaches, so it follows DHCP; the tablet has to be on the same network, also with the cable in. In the settings window, and in the tray menu where it switches without a restart; `uscreen doctor` checks what it needs.
+
 ## 1.2.22 — 2026-12-20
 
 - `uscreen doctor` now compares the version of the app on the tablet with the host and warns when they differ. An old host with a newer app does not understand its messages, which showed up as a laggy pen.

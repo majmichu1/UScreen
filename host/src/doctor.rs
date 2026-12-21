@@ -686,6 +686,36 @@ fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
+/// Where distributions put PipeWire's modules.
+const PIPEWIRE_MODULE_DIRS: &[&str] = &[
+    "/usr/lib/pipewire-0.3",
+    "/usr/lib64/pipewire-0.3",
+    "/usr/lib/x86_64-linux-gnu/pipewire-0.3",
+    "/usr/lib/aarch64-linux-gnu/pipewire-0.3",
+];
+
+/// Sound on the tablet needs three things the daemon cannot provide itself.
+fn check_audio(r: &mut Report, cfg: &FileConfig) {
+    if !cfg.audio {
+        r.line(Level::Ok, "sound on the tablet", "off (audio = false)");
+        return;
+    }
+    if !command_exists("pipewire") {
+        r.line(Level::Fail, "sound on the tablet", "on, but `pipewire` is not installed");
+        return;
+    }
+    let module = PIPEWIRE_MODULE_DIRS
+        .iter()
+        .any(|d| std::path::Path::new(d).join("libpipewire-module-roc-sink.so").exists());
+    if module {
+        r.line(Level::Ok, "sound on the tablet", "output \"Tablet (UScreen)\" sends to the tablet's address on the network");
+    } else {
+        r.line(Level::Warn, "sound on the tablet", "PipeWire's Roc module was not found");
+        r.hint("install it: pipewire-roc (Arch), pipewire-module-roc (Fedora); on Debian and Ubuntu it is part of libpipewire-0.3-modules");
+    }
+    r.hint("on the tablet: Roc Droid, set to receive, on the same network");
+}
+
 /// Whether plugging the cable in is actually enough on its own.
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
@@ -965,6 +995,7 @@ pub async fn run() -> Result<()> {
     section("Desktop");
     check_osk(&mut r).await;
     check_rotation(&mut r, &cfg);
+    check_audio(&mut r, &cfg);
 
     section("Colour");
     check_colour(&mut r).await;
