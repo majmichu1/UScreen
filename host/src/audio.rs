@@ -25,6 +25,7 @@
 //! wlan0, never mobile data, a VPN or a configured one; without it there is
 //! no sound.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -76,12 +77,38 @@ context.modules = [
     )
 }
 
+/// Have the kernel kill the child when the daemon dies, also when the daemon
+/// was killed and could not clean up (`kill_on_drop` never runs then).
+///
+/// The signal follows the thread that spawns, not the process. The daemon
+/// spawns from a tokio worker, and those live until the runtime shuts down.
+fn die_with_daemon(command: &mut std::process::Command) {
+    let daemon = std::process::id();
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Killed between fork and prctl: that death sends no signal any
+            // more, but this process already has another parent.
+            if libc::getppid() as u32 != daemon {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
 fn start(conf: &Path, host: &str) -> Option<Child> {
     if let Err(e) = std::fs::write(conf, pipewire_conf(host)) {
         warn!("Sound on the tablet: cannot write {}: {}", conf.display(), e);
         return None;
     }
-    match Command::new("pipewire").arg("-c").arg(conf).kill_on_drop(true).spawn() {
+    let mut command = Command::new("pipewire");
+    command.arg("-c").arg(conf).kill_on_drop(true);
+    die_with_daemon(command.as_std_mut());
+    match command.spawn() {
         Ok(child) => {
             info!("Sound on the tablet: output \"Tablet (UScreen)\" sends to {}, unencrypted", host);
             Some(child)
@@ -252,5 +279,21 @@ mod tests {
         let mut sink = Sink { child, pipewire, started: Instant::now() };
         drop(server);
         assert!(matches!(ended(&mut sink).await, Ended::PipeWireGone));
+    }
+
+    /// The kernel looks at the spawning thread, so a thread that ends stands
+    /// in for a daemon that was killed.
+    #[test]
+    fn child_dies_with_the_one_who_spawned_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::thread::spawn(|| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            die_with_daemon(&mut command);
+            command.spawn().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 }
