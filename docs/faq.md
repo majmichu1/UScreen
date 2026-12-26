@@ -27,7 +27,8 @@ daemon reconnects on its own whenever the cable is out. The tablet goes back
 to USB-only when it reboots, so that one command has to be repeated after a
 tablet restart. `uscreen wifi --off` forgets it. Nothing new is exposed on
 your network by UScreen itself: the video and input ports stay on loopback,
-reached through the tunnel adb builds.
+reached through the tunnel adb builds. (Only the optional sound, `audio`, goes
+over the network directly, unencrypted; it is off by default.)
 
 **Does UScreen support Samsung S Pen pressure and tilt?**
 Yes: pressure, tilt, the eraser end and the stylus button are all forwarded
@@ -93,7 +94,8 @@ Android 8.1 and newer, on any device with a hardware H.264 decoder.
 **Is screen or input data sent to the cloud?**
 No. Screen and input data never leave the cable (or your own network if you
 chose Wi-Fi). The only outbound request is an optional check of the latest
-release tag on GitHub, off with `check_updates = false`. See
+release tag on GitHub, off with `check_updates = false`. The optional sound
+(`audio`, off by default) goes over your own network to the tablet, unencrypted. See
 [SECURITY.md](../SECURITY.md).
 
 **How is UScreen different from Weylus?**

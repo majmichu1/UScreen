@@ -22,6 +22,9 @@ Nothing listens on the network unless the user turns wireless on.
   it, and the app must present it first or the socket is closed.
 - Wi-Fi today is adb's: `uscreen wifi` keeps adb connected over the network and
   everything above still runs through `adb reverse`.
+- The optional sound (`audio`, off by default) does not use these ports or adb:
+  it is sent straight to the tablet's Wi-Fi address, unencrypted and without
+  the token. This design does not cover it.
 - Nothing is encrypted. That is acceptable on loopback and over USB, and not
   acceptable on a network.
 

@@ -35,7 +35,8 @@ Ubuntu/Debian, Arch Linux and openSUSE.
 - **Plug in and it works.** The daemon starts with your desktop, finds the
   tablet over adb, launches the app on it and sizes the display to its panel.
 - **Private by construction.** Loopback-only ports guarded by a per-session
-  token, no telemetry, no account. See [SECURITY.md](SECURITY.md).
+  token, no telemetry, no account. The one exception is the optional sound, off
+  by default, which goes over your network unencrypted. See [SECURITY.md](SECURITY.md).
 - **Honest about its edges.** Wi-Fi is a fallback and the stutter is
   [quantified](docs/benchmarks.md#usb-vs-wi-fi-h264-quiet-link); KDE gets the
   full automation, other desktops get the display and manual mapping.
@@ -168,9 +169,11 @@ settings from the computer.
   [Roc Droid](https://github.com/roc-streaming/roc-droid) app on the tablet
   set to receive, and the tablet on the same network: sound goes over Wi-Fi
   even when the picture goes over the cable. The daemon asks the tablet for
-  its address each time it attaches, so a new address from the router is
-  followed by itself.
-  `uscreen doctor` checks these.
+  its Wi-Fi address each time it attaches, so a new address from the router is
+  followed by itself; without a Wi-Fi address there is no sound.
+  `uscreen doctor` checks these. **The sound is not encrypted and not covered by
+  the session token**: anyone on that network can listen in
+  ([details](SECURITY.md#the-exception-sound-on-the-tablet)).
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is
@@ -226,7 +229,8 @@ Other desktops get the display and the stream; mapping is manual there.
 
 **Is anything sent to the cloud?** No. Screen and input data never leave the
 cable; the only outbound request is an optional version check against GitHub
-(`check_updates = false` turns it off).
+(`check_updates = false` turns it off). The optional sound, off by default, goes
+over your own network to the tablet, unencrypted.
 
 **How do I uninstall it completely?** [SECURITY.md](SECURITY.md#how-to-uninstall-completely)
 lists every file.

@@ -490,10 +490,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // The computer's sound on the tablet. A channel like the mode: the tray
     // switches it while the daemon runs, and that choice is written back.
     let (audio_tx, _) = watch::channel(file_cfg.audio);
+    let (no_wifi_tx, no_wifi_rx) = watch::channel(false);
     let audio_handle = {
         let (on_rx, serial_rx) = (audio_tx.subscribe(), serial_rx.clone());
-        let fallback = audio::tablet_host(&file_cfg.wifi_address).map(str::to_owned);
-        Some(tokio::spawn(async move { audio::run(on_rx, serial_rx, fallback).await }))
+        Some(tokio::spawn(async move { audio::run(on_rx, serial_rx, no_wifi_tx).await }))
     };
     let mut audio_rx_save = audio_tx.subscribe();
     let audio_save_handle = tokio::spawn(async move {
@@ -535,7 +535,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let tray_shutdown_tx = shutdown_tx.clone();
     let tray_audio_tx = audio_tx.clone();
     let tray_handle = tokio::spawn(async move {
-        tray::run(tray_mode_tx, tray_audio_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
+        tray::run(tray_mode_tx, tray_audio_tx, no_wifi_rx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
     });
 
     // Plug-and-play: watch for the tablet over ADB, set up port forwarding
@@ -1369,7 +1369,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
 }
 
 /// The tablet's own address on the wireless network.
-pub(crate) async fn tablet_ip(serial: &str) -> Option<String> {
+async fn tablet_ip(serial: &str) -> Option<String> {
     // `ip route` is present on every Android that adb can reach, and the
     // route to the default gateway carries the source address we want.
     // Asked for wlan0 first, since a tablet on USB may also have a tethering
@@ -1382,21 +1382,35 @@ pub(crate) async fn tablet_ip(serial: &str) -> Option<String> {
         let Ok(out) = tokio::process::Command::new("adb").args(&args).output().await else {
             continue;
         };
-        let text = String::from_utf8_lossy(&out.stdout);
-        // "inet 192.168.1.42/24 …" or "… src 192.168.1.42 …"
-        let mut words = text.split_whitespace().peekable();
-        while let Some(w) = words.next() {
-            if w != "inet" && w != "src" {
-                continue;
-            }
-            let Some(value) = words.peek() else { continue };
-            let ip = value.split('/').next().unwrap_or(value);
-            if ip.starts_with("127.") || !ip.contains('.') {
-                continue;
-            }
-            if ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok()) {
-                return Some(ip.to_string());
-            }
+        if let Some(ip) = ipv4_in(&String::from_utf8_lossy(&out.stdout)) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// The tablet's address on wlan0 and nothing else. For the sound, which goes
+/// there unencrypted: `tablet_ip` may answer with mobile data or a VPN.
+async fn wlan_ip(serial: &str) -> Option<String> {
+    let (_, text) = app_query(serial, &["ip", "-f", "inet", "addr", "show", "wlan0"]).await?;
+    ipv4_in(&text)
+}
+
+/// The first address in the output of `ip addr` or `ip route get`.
+fn ipv4_in(text: &str) -> Option<String> {
+    // "inet 192.168.1.42/24 …" or "… src 192.168.1.42 …"
+    let mut words = text.split_whitespace().peekable();
+    while let Some(w) = words.next() {
+        if w != "inet" && w != "src" {
+            continue;
+        }
+        let Some(value) = words.peek() else { continue };
+        let ip = value.split('/').next().unwrap_or(value);
+        if ip.starts_with("127.") || !ip.contains('.') {
+            continue;
+        }
+        if ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok()) {
+            return Some(ip.to_string());
         }
     }
     None
@@ -2017,6 +2031,17 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_address_is_read_from_ip_addr() {
+        let up = "30: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP\n    \
+                  inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0\n       \
+                  valid_lft forever preferred_lft forever\n";
+        assert_eq!(ipv4_in(up).as_deref(), Some("192.168.1.42"));
+        // Wi-Fi off: the interface is there, without an address.
+        assert_eq!(ipv4_in("30: wlan0: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n"), None);
+        assert_eq!(ipv4_in(""), None);
+    }
 
     #[test]
     fn reconnect_respects_manual_resolution_and_restores_tablet_settings() {

@@ -5,7 +5,7 @@ Full notes for each version are on the
 
 ## Unreleased
 
-- New `audio` setting (off by default): the computer's sound on the tablet. While a tablet is attached there is an extra sound output, "Tablet (UScreen)", sent with PipeWire's Roc module to the Roc Droid app on the tablet. The tablet's address is asked over adb each time it attaches, so it follows DHCP; the tablet has to be on the same network, also with the cable in. In the settings window, and in the tray menu where it switches without a restart; `uscreen doctor` checks what it needs.
+- New `audio` setting (off by default): the computer's sound on the tablet. While a tablet is attached there is an extra sound output, "Tablet (UScreen)", sent with PipeWire's Roc module to the Roc Droid app on the tablet. The sound goes over Wi-Fi also with the cable in, and it is not encrypted and not covered by the session token: anyone on that network can listen in. It is sent only to the tablet's Wi-Fi address, asked over adb each time the tablet attaches. In the settings window, and in the tray menu where it switches without a restart; `uscreen doctor` checks what it needs.
 
 ## 1.2.22 — 2026-12-20
 

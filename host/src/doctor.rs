@@ -695,7 +695,7 @@ const PIPEWIRE_MODULE_DIRS: &[&str] = &[
 ];
 
 /// Sound on the tablet needs three things the daemon cannot provide itself.
-fn check_audio(r: &mut Report, cfg: &FileConfig) {
+async fn check_audio(r: &mut Report, cfg: &FileConfig) {
     if !cfg.audio {
         r.line(Level::Ok, "sound on the tablet", "off (audio = false)");
         return;
@@ -707,11 +707,19 @@ fn check_audio(r: &mut Report, cfg: &FileConfig) {
     let module = PIPEWIRE_MODULE_DIRS
         .iter()
         .any(|d| std::path::Path::new(d).join("libpipewire-module-roc-sink.so").exists());
-    if module {
-        r.line(Level::Ok, "sound on the tablet", "output \"Tablet (UScreen)\" sends to the tablet's address on the network");
-    } else {
+    if !module {
         r.line(Level::Warn, "sound on the tablet", "PipeWire's Roc module was not found");
         r.hint("install it: pipewire-roc (Arch), pipewire-module-roc (Fedora); on Debian and Ubuntu it is part of libpipewire-0.3-modules");
+    } else if let Some(serial) = crate::adb_devices().await.unwrap_or_default().first() {
+        match crate::wlan_ip(serial).await {
+            Some(ip) => r.line(Level::Ok, "sound on the tablet", &format!("goes to {} over Wi-Fi, unencrypted", ip)),
+            None => {
+                r.line(Level::Warn, "sound on the tablet", "none: the tablet has no Wi-Fi (wlan0) address");
+                r.hint("connect the tablet to the same network; sound goes over Wi-Fi even with the cable in");
+            }
+        }
+    } else {
+        r.line(Level::Ok, "sound on the tablet", "on; goes over Wi-Fi, unencrypted, once a tablet is attached");
     }
     r.hint("on the tablet: Roc Droid, set to receive, on the same network");
 }
@@ -995,7 +1003,7 @@ pub async fn run() -> Result<()> {
     section("Desktop");
     check_osk(&mut r).await;
     check_rotation(&mut r, &cfg);
-    check_audio(&mut r, &cfg);
+    check_audio(&mut r, &cfg).await;
 
     section("Colour");
     check_colour(&mut r).await;

@@ -168,9 +168,11 @@ pub struct FileConfig {
     pub follow_rotation: bool,
     /// Play this computer's sound on the tablet: an extra sound output,
     /// "Tablet (UScreen)", that exists while a tablet is attached. Sent with
-    /// PipeWire's Roc module to the Roc Droid app on the tablet, over the
-    /// network even when the picture goes over the cable, so it needs
-    /// `wifi_address`. Also switchable from the tray.
+    /// PipeWire's Roc module to the Roc Droid app on the tablet, over Wi-Fi
+    /// even when the picture goes over the cable. Not encrypted and not
+    /// covered by the session token: anyone on that network can listen in.
+    /// Goes only to the tablet's wlan0 address; without one there is no
+    /// sound. Also switchable from the tray.
     pub audio: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,

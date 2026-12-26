@@ -39,6 +39,8 @@ struct UScreenTray {
     pen_only: bool,
     audio: bool,
     audio_tx: watch::Sender<bool>,
+    /// The sound is on, but the tablet has no Wi-Fi address to send it to.
+    no_wifi: bool,
     tablet_present: bool,
     /// Newer release, when the daily check found one.
     update: Option<String>,
@@ -145,7 +147,11 @@ impl Tray for UScreenTray {
             }
             .into(),
             CheckmarkItem {
-                label: "Sound on the tablet".into(),
+                label: if self.no_wifi {
+                    "Sound on the tablet — none, the tablet is not on Wi-Fi".into()
+                } else {
+                    "Sound on the tablet (Wi-Fi, unencrypted)".into()
+                },
                 checked: self.audio,
                 // Same rule as the mode above: the channel is the truth.
                 activate: Box::new(|t: &mut Self| {
@@ -244,6 +250,7 @@ fn open_settings() {
 pub async fn run(
     mode_tx: watch::Sender<bool>,
     audio_tx: watch::Sender<bool>,
+    mut no_wifi_rx: watch::Receiver<bool>,
     mut tablet_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     mut update_rx: watch::Receiver<crate::update::Available>,
@@ -255,6 +262,7 @@ pub async fn run(
         pen_only: *mode_rx.borrow_and_update(),
         audio: *audio_rx.borrow_and_update(),
         audio_tx,
+        no_wifi: *no_wifi_rx.borrow_and_update(),
         tablet_present: *tablet_rx.borrow_and_update(),
         update: update_rx.borrow_and_update().clone(),
         mode_tx,
@@ -286,6 +294,11 @@ pub async fn run(
                 if r.is_err() { break; }
                 let audio = *audio_rx.borrow();
                 handle.update(move |t: &mut UScreenTray| t.audio = audio).await;
+            }
+            r = no_wifi_rx.changed() => {
+                if r.is_err() { break; }
+                let no_wifi = *no_wifi_rx.borrow();
+                handle.update(move |t: &mut UScreenTray| t.no_wifi = no_wifi).await;
             }
             r = tablet_rx.changed() => {
                 if r.is_err() { break; }

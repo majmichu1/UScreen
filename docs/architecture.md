@@ -37,6 +37,8 @@
 - `uscreen` — the daemon: adb monitor, per-tablet sessions, tray icon, config.
 - `evdi_helper` — one per tablet slot, owns one EVDI card.
 - `ffmpeg` — one per slot (unless built with the in-process encoder).
+- `pipewire` — only with `audio = true` and a tablet attached: a client process
+  with the Roc sink, not the session's own PipeWire.
 - `uscreen-gui` — optional settings window, talks to the daemon through the
   config file and the PID file.
 
@@ -70,4 +72,5 @@ button down/up.
 
 Loopback-only ports, a per-run random token required before any data flows,
 private runtime directory for the FIFO and token, no network traffic except an
-optional update check. Details and threat model in [SECURITY.md](../SECURITY.md).
+optional update check and the optional sound (`audio`, off by default), which
+goes to the tablet's Wi-Fi address unencrypted and without the token. Details and threat model in [SECURITY.md](../SECURITY.md).
