@@ -10,6 +10,11 @@
 //! touching the user's PipeWire configuration, and it is gone the moment that
 //! process is: with no tablet there is no dead output left to send sound into.
 //!
+//! When the session's PipeWire goes away the module unloads itself, but the
+//! process around it runs on, without an output. So the daemon keeps a
+//! connection to PipeWire of its own: when that closes, the process is
+//! replaced as soon as PipeWire answers again.
+//!
 //! Roc is UDP and `adb reverse` forwards TCP only, so the sound needs the
 //! tablet's network address even while the picture goes over the cable. The
 //! tablet is asked for it over adb each time it attaches, so a new address
@@ -20,8 +25,10 @@
 //! wlan0, never mobile data, a VPN or a configured one; without it there is
 //! no sound.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -31,8 +38,8 @@ const SOURCE_PORT: u16 = 10001;
 const REPAIR_PORT: u16 = 10002;
 const CONTROL_PORT: u16 = 10003;
 
-/// A sink that dies sooner than this never worked (no Roc module, no
-/// PipeWire session); one that ran longer lost its PipeWire and is retried.
+/// A sink that dies sooner than this never worked (no Roc module); one that
+/// ran longer is started again.
 const STARTED_AFTER: Duration = Duration::from_secs(3);
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How often a tablet without a Wi-Fi address is asked again.
@@ -86,6 +93,43 @@ fn start(conf: &Path, host: &str) -> Option<Child> {
     }
 }
 
+struct Sink {
+    child: Child,
+    /// Never written to; it is there to notice PipeWire going away.
+    pipewire: UnixStream,
+    started: Instant,
+}
+
+enum Ended {
+    Exited(String),
+    PipeWireGone,
+}
+
+/// Wait until the sink stops being one.
+async fn ended(sink: &mut Sink) -> Ended {
+    let mut buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            status = sink.child.wait() => {
+                return Ended::Exited(status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
+            }
+            n = sink.pipewire.read(&mut buf) => {
+                if matches!(n, Ok(0) | Err(_)) {
+                    return Ended::PipeWireGone;
+                }
+            }
+        }
+    }
+}
+
+/// The session's PipeWire socket, found the way libpipewire finds it.
+fn pipewire_socket() -> PathBuf {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let dir = var("PIPEWIRE_RUNTIME_DIR").or_else(|| var("XDG_RUNTIME_DIR")).unwrap_or_default();
+    // An absolute PIPEWIRE_REMOTE replaces the directory.
+    PathBuf::from(dir).join(var("PIPEWIRE_REMOTE").unwrap_or_else(|| "pipewire-0".into()))
+}
+
 /// Keep the output there exactly while the setting is on and a tablet is
 /// attached. `on_rx` is the setting, switchable from the tray while running;
 /// `serial_rx` names the attached tablet. `no_wifi_tx` tells the tray that
@@ -96,7 +140,7 @@ pub async fn run(
     no_wifi_tx: watch::Sender<bool>,
 ) {
     let conf = crate::runtime::runtime_dir().join("audio.conf");
-    let mut sink: Option<(Child, Instant)> = None;
+    let mut sink: Option<Sink> = None;
     // Where the sound goes, looked up again whenever the tablet changes.
     let mut host: Option<String> = None;
     let mut host_stale = true;
@@ -104,12 +148,14 @@ pub async fn run(
     // setting or of the tablet, so a broken setup is tried once per change
     // instead of every few seconds forever.
     let mut failed = false;
+    // PipeWire did not answer; said once, then tried until it does.
+    let mut waiting = false;
     loop {
         let on = *on_rx.borrow_and_update();
         let serial = serial_rx.borrow_and_update().clone();
         let Some(serial) = serial.filter(|_| on) else {
-            if let Some((mut child, _)) = sink.take() {
-                let _ = child.kill().await;
+            if let Some(mut old) = sink.take() {
+                let _ = old.child.kill().await;
                 info!("Sound on the tablet: output removed");
             }
             host_stale = true;
@@ -126,8 +172,8 @@ pub async fn run(
             let new_host = crate::wlan_ip(&serial).await;
             if new_host != host {
                 // The tablet came back with another address: send there.
-                if let Some((mut child, _)) = sink.take() {
-                    let _ = child.kill().await;
+                if let Some(mut old) = sink.take() {
+                    let _ = old.child.kill().await;
                 }
                 host = new_host;
             }
@@ -144,8 +190,20 @@ pub async fn run(
         }
         if sink.is_none() && !failed {
             if let Some(h) = &host {
-                sink = start(&conf, h).map(|child| (child, Instant::now()));
-                failed = sink.is_none();
+                match UnixStream::connect(pipewire_socket()).await {
+                    Ok(pipewire) => {
+                        waiting = false;
+                        sink = start(&conf, h)
+                            .map(|child| Sink { child, pipewire, started: Instant::now() });
+                        failed = sink.is_none();
+                    }
+                    Err(e) => {
+                        if !waiting {
+                            warn!("Sound on the tablet: PipeWire does not answer ({}), waiting for it", e);
+                        }
+                        waiting = true;
+                    }
+                }
             }
         }
         tokio::select! {
@@ -159,17 +217,40 @@ pub async fn run(
                 host_stale = true;
             }
             _ = tokio::time::sleep(ASK_AGAIN_AFTER), if host.is_none() => host_stale = true,
-            status = async { sink.as_mut().unwrap().0.wait().await }, if sink.is_some() => {
-                let (_, started) = sink.take().unwrap();
-                let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
-                if started.elapsed() < STARTED_AFTER {
-                    warn!("Sound on the tablet: pipewire stopped at once ({}). `uscreen doctor` checks what it needs.", status);
-                    failed = true;
-                } else {
-                    warn!("Sound on the tablet: pipewire stopped ({}), starting it again", status);
-                    tokio::time::sleep(RETRY_AFTER).await;
+            _ = tokio::time::sleep(RETRY_AFTER), if waiting && host.is_some() => {}
+            end = async { ended(sink.as_mut().unwrap()).await }, if sink.is_some() => {
+                let mut old = sink.take().unwrap();
+                match end {
+                    Ended::Exited(status) if old.started.elapsed() < STARTED_AFTER => {
+                        warn!("Sound on the tablet: pipewire stopped at once ({}). `uscreen doctor` checks what it needs.", status);
+                        failed = true;
+                        continue;
+                    }
+                    Ended::Exited(status) => {
+                        warn!("Sound on the tablet: pipewire stopped ({}), starting it again", status);
+                    }
+                    Ended::PipeWireGone => {
+                        warn!("Sound on the tablet: PipeWire went away, making the output again");
+                        let _ = old.child.kill().await;
+                    }
                 }
+                tokio::time::sleep(RETRY_AFTER).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The process outlives its module, so its exit alone says nothing.
+    #[tokio::test]
+    async fn sink_ends_when_pipewire_closes_the_connection() {
+        let (pipewire, server) = UnixStream::pair().unwrap();
+        let child = Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        let mut sink = Sink { child, pipewire, started: Instant::now() };
+        drop(server);
+        assert!(matches!(ended(&mut sink).await, Ended::PipeWireGone));
     }
 }
