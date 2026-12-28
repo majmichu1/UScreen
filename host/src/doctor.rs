@@ -754,8 +754,7 @@ async fn check_webcam(r: &mut Report, cfg: &FileConfig) {
         r.line(Level::Ok, "v4l2loopback", "loaded, webcams can be created");
     } else {
         r.line(Level::Fail, "v4l2loopback", "/dev/v4l2loopback is not writable for you");
-        r.hint("the packages' udev rule (60-uscreen-v4l2loopback.rules) hands it to the logged-in user; \
-                without it, join the `video` group and log in again");
+        r.hint("sudo install -Dm644 packaging/60-uscreen-v4l2loopback.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --name-match=v4l2loopback");
     }
 }
 

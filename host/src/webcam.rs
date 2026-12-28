@@ -507,6 +507,9 @@ impl Feed {
 
 struct Webcams {
     feeds: Vec<Feed>,
+    /// Every camera the tablet listed, with its webcam's name: what to bring
+    /// back when it returns after the idle webcams were removed.
+    cameras: Vec<(Camera, String)>,
     next_id: u64,
     /// adb serial the tablet is reached through now, `None` once unplugged.
     serial: Option<String>,
@@ -543,7 +546,8 @@ impl Webcams {
         let device = getprop(&serial, "ro.serialno").await;
         if !device.is_empty() && self.device.as_deref() == Some(device.as_str()) {
             // The same tablet over another transport, or back while an app
-            // still held its webcams: keep them, restart what was running.
+            // still held its webcams: keep them, restart what was running,
+            // and bring back the idle ones if they were removed meanwhile.
             info!("Webcams: tablet reached through {}", serial);
             self.serial = Some(serial.clone());
             self.unplugged_at = None;
@@ -556,6 +560,7 @@ impl Webcams {
                     feed.show(Still::Standby).await;
                 }
             }
+            self.create_missing().await;
             return None;
         }
         // Another tablet: the previous one's webcams go now.
@@ -575,7 +580,19 @@ impl Webcams {
         self.serial = Some(serial);
         self.device = Some(device);
         self.unplugged_at = None;
-        for (camera, label) in webcams {
+        self.cameras = webcams;
+        self.create_missing().await;
+    }
+
+    /// The tablet's cameras without a webcam. One left from another tablet,
+    /// because an app still holds it, is not connected and does not count.
+    fn missing(&self) -> Vec<(Camera, String)> {
+        let has_webcam = |c: &Camera| self.feeds.iter().any(|f| f.connected && f.camera.id == c.id);
+        self.cameras.iter().filter(|(c, _)| !has_webcam(c)).cloned().collect()
+    }
+
+    async fn create_missing(&mut self) {
+        for (camera, label) in self.missing() {
             let Some(path) = loopback_add(&label).await else {
                 warn!("{}: could not create the webcam (is v4l2loopback loaded?)", label);
                 continue;
@@ -664,6 +681,7 @@ pub async fn run(
     let (tx, mut readers_rx) = mpsc::unbounded_channel();
     let mut cams = Webcams {
         feeds: Vec::new(),
+        cameras: Vec::new(),
         next_id: 0,
         serial: None,
         device: None,
@@ -842,6 +860,43 @@ mod tests {
         assert!(grace_over(Some(gone), gone + UNPLUG_GRACE));
         // Still plugged in: nothing to wait for.
         assert!(!grace_over(None, gone + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn removed_webcams_are_missing_once_the_tablet_is_back() {
+        let feed = |id: u32, connected: bool| Feed {
+            id: 0,
+            camera: Camera { id, facing: Facing::Back, width: 0, height: 0 },
+            label: String::new(),
+            path: PathBuf::new(),
+            stop: Arc::default(),
+            watcher: None,
+            readers: 0,
+            connected,
+            size: output_size(1),
+            orientation: 0,
+            child: None,
+            camera_on: false,
+            failures: 0,
+        };
+        let mut cams = Webcams {
+            feeds: vec![feed(3, true), feed(0, true), feed(2, true)],
+            cameras: choose("T", &parse_cameras(LIST), &parse_fields_of_view(DUMPSYS)),
+            next_id: 0,
+            serial: None,
+            device: None,
+            unplugged_at: None,
+            rotation: 1,
+            tx: mpsc::unbounded_channel().0,
+        };
+        let missing = |cams: &Webcams| cams.missing().iter().map(|(c, _)| c.id).collect::<Vec<_>>();
+        assert!(missing(&cams).is_empty());
+        // Only the webcam an app held outlived the wait.
+        cams.feeds.truncate(1);
+        assert_eq!(missing(&cams), [0, 2]);
+        // The held webcam is another tablet's.
+        cams.feeds[0].connected = false;
+        assert_eq!(missing(&cams), [3, 0, 2]);
     }
 
     #[test]

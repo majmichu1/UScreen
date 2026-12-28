@@ -169,8 +169,8 @@ settings from the computer.
   `v4l2loopback-utils`, the module loaded without webcams of its own
   (`sudo modprobe v4l2loopback devices=0`), and write access to
   `/dev/v4l2loopback`, which the packages' udev rule gives the logged-in
-  user (from source, install `packaging/60-uscreen-v4l2loopback.rules`, or
-  join the `video` group); `uscreen doctor` checks all of it, versions
+  user (from source, install `packaging/60-uscreen-v4l2loopback.rules` into
+  `/etc/udev/rules.d/`); `uscreen doctor` checks all of it, versions
   included (scrcpy 3.0, v4l2loopback 0.13 or newer).
   Apps mirror your own preview, as with any webcam; what others receive is
   not mirrored.
