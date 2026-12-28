@@ -835,6 +835,12 @@ impl EraserPressureMode {
         let p = raw.clamp(0, PEN_PRESSURE_MAX);
         // Any sample above the 8-bit ceiling proves a real full-range eraser.
         if p > ERASER_8BIT_MAX {
+            if matches!(*self, Self::EightBit { .. } | Self::NoPressure) {
+                info!(
+                    "Eraser reported {}/{} — switching back to full-range pressure",
+                    p, PEN_PRESSURE_MAX
+                );
+            }
             *self = Self::FullRange;
             return p;
         }
@@ -959,7 +965,7 @@ impl InjectDevices {
     }
 
     fn release_pen(&mut self) {
-        if self.pen_state != PenState::Out {
+        if self.pen_state != PenState::Out || self.active_pen_tool.is_some() {
             // If the tip is still down (dropped UP, disconnect, or mode switch
             // mid-stroke), emit tip-up in its own frame first so libinput sees
             // a clean zero-pressure tip release before proximity-out.
@@ -2114,20 +2120,56 @@ fn handle_event(
                     return;
                 }
                 let tool = if eraser { BTN_TOOL_RUBBER } else { BTN_TOOL_PEN };
+                if action == 1 {
+                    // An orphan UP when already out of proximity must not
+                    // fabricate Hover or an active tool that was never
+                    // asserted in the kernel.
+                    if guard.pen_state == PenState::Out && guard.active_pen_tool.is_none() {
+                        return;
+                    }
+                    let tool_changed = guard.active_pen_tool.is_some_and(|prev| prev != tool);
+                    let ok = if let Some(ref mut dev) = guard.pen {
+                        match dev.inject_pen(abs_x, abs_y, 0, tilt_x_deg, tilt_y_deg, 1, eraser) {
+                            Ok(_) => true,
+                            Err(e) => { warn!("Failed to inject pen: {}", e); false }
+                        }
+                    } else {
+                        info!("Pen UP   at ({}, {})", abs_x, abs_y);
+                        false
+                    };
+                    if ok {
+                        guard.last_pen_pos = Some((abs_x, abs_y));
+                        guard.pen_state = PenState::Hover(Instant::now());
+                        if tool_changed {
+                            // Tool flipped during lift: leave proximity with
+                            // the previous tool in its own frame so the kernel
+                            // never stays latched on the old tool.
+                            guard.release_pen();
+                        }
+                    }
+                    return;
+                }
                 if matches!(action, 0 | 2 | 3)
                     && guard.active_pen_tool.is_some_and(|prev| prev != tool)
                 {
-                    // Leave proximity with the old tool in its own frame so
-                    // libinput never sees BTN_TOOL_PEN and BTN_TOOL_RUBBER
-                    // asserted at the same time.
+                    // Leave proximity with the old tool (lifting BTN_TOUCH
+                    // first if in contact) in its own SYN frame so libinput
+                    // never sees BTN_TOOL_PEN and BTN_TOOL_RUBBER active at
+                    // the same time.
                     guard.release_pen();
+                } else if action == 0 && guard.pen_state == PenState::Contact {
+                    // A fresh DOWN while still in Contact means the previous
+                    // UP was dropped; lift BTN_TOUCH in its own frame first.
+                    guard.release_pen_tip();
                 }
                 let effective_pressure = if eraser && matches!(action, 0 | 2) {
                     guard.eraser_pressure.normalize(abs_pressure)
                 } else {
                     abs_pressure
                 };
-                let inject_action = if action == 2 && guard.active_pen_tool != Some(tool) {
+                let inject_action = if action == 2
+                    && (guard.active_pen_tool != Some(tool) || guard.pen_state != PenState::Contact)
+                {
                     0
                 } else {
                     action
@@ -2155,13 +2197,13 @@ fn handle_event(
                 };
                 if ok {
                     // Lift included: its position is the last the pen was seen at.
-                    if matches!(action, 0..=3) {
+                    if matches!(action, 0 | 2 | 3) {
                         guard.last_pen_pos = Some((abs_x, abs_y));
                         guard.active_pen_tool = Some(tool);
                     }
                     match action {
                         0 | 2 => guard.pen_state = PenState::Contact,
-                        1 | 3 => guard.pen_state = PenState::Hover(Instant::now()),
+                        3 => guard.pen_state = PenState::Hover(Instant::now()),
                         5 | 6 => {
                             guard.pen_button = action == 5;
                             if matches!(guard.pen_state, PenState::Hover(_)) {
@@ -2992,5 +3034,73 @@ mod tests {
         assert_eq!(f.len(), 5, "pen down (2) + pen up (1) + proximity-out (1) + eraser hover (1)");
         assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)) && f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
         assert!(f[4].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+    }
+
+    #[test]
+    fn tool_transition_state_machine_never_latches_tool_or_touch() {
+        let send = |u: &Arc<std::sync::Mutex<InjectDevices>>, pressure: f64, eraser: bool, action: u8| {
+            let (mode_tx, _) = watch::channel(false);
+            handle_event(
+                InputEvent::Pen {
+                    x: 0.5, y: 0.5, pressure, tilt_x: 0.0, tilt_y: 0.0, eraser, action,
+                },
+                u, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+            );
+        };
+
+        // 1. Mid-contact flip (missed UP on eraser before pen tip DOWN):
+        //    emits tip-up frame, then proximity-out frame, then pen-in + pen-down.
+        let (dev1, p1) = device_over_file("flip-from-contact");
+        let u1 = devices_with_pen(dev1);
+        send(&u1, 0.5, true, 0);  // eraser down (2 frames)
+        send(&u1, 0.5, false, 0); // pen down with no eraser UP
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(f1.len(), 6, "eraser down(2) + tip-up(1) + prox-out(1) + pen down(2)");
+        assert!(f1[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && !f1[2].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f1[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)) && f1[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f1[4].contains(&(EV_KEY, BTN_TOOL_PEN, 1)) && !f1[4].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+        assert!(f1[5].contains(&(EV_KEY, BTN_TOUCH, 1)));
+
+        // 2. UP arriving with mismatched eraser flag must not desync active_pen_tool
+        //    or leave BTN_TOOL_RUBBER latched when the pen tip enters next.
+        let (dev2, p2) = device_over_file("flip-mismatched-up");
+        let u2 = devices_with_pen(dev2);
+        send(&u2, 0.5, true, 0);  // eraser down (2 frames)
+        send(&u2, 0.0, false, 1); // UP reports pen instead of eraser -> tip-up + prox-out
+        assert!(u2.lock().unwrap().active_pen_tool.is_none());
+        assert!(u2.lock().unwrap().pen_state == PenState::Out);
+        send(&u2, 0.0, false, 3); // pen hover enters cleanly
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(f2.len(), 5, "eraser down(2) + tip-up(1) + prox-out(1) + pen hover(1)");
+        assert!(f2[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f2[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)) && f2[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f2[4].contains(&(EV_KEY, BTN_TOOL_PEN, 1)));
+
+        // 3. Orphan UP while Out emits nothing and keeps state Out.
+        let (dev3, p3) = device_over_file("orphan-up");
+        let u3 = devices_with_pen(dev3);
+        send(&u3, 0.0, true, 1);
+        assert!(u3.lock().unwrap().pen_state == PenState::Out);
+        assert!(u3.lock().unwrap().active_pen_tool.is_none());
+        assert!(frames(&p3).is_empty());
+        let _ = std::fs::remove_file(&p3);
+
+        // 4. Missed UP followed by same-tool DOWN lifts BTN_TOUCH in its own
+        //    frame first; MOVE after Hover re-asserts BTN_TOUCH=1.
+        let (dev4, p4) = device_over_file("missed-up-same-tool");
+        let u4 = devices_with_pen(dev4);
+        send(&u4, 0.5, false, 0); // down (2)
+        send(&u4, 0.5, false, 0); // missed UP -> tip-up (1) + down (2)
+        send(&u4, 0.0, false, 3); // hover (1) -> BTN_TOUCH=0
+        send(&u4, 0.5, false, 2); // move without DOWN -> promoted to down (2)
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(f4.len(), 8);
+        assert!(f4[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f4[4].contains(&(EV_KEY, BTN_TOUCH, 1)));
+        assert!(f4[5].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f4[7].contains(&(EV_KEY, BTN_TOUCH, 1)));
     }
 }
