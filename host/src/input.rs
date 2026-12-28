@@ -683,7 +683,10 @@ impl UInputDevice {
                 // HOVER — pen near screen, cursor follows without clicking.
                 // Requires no INPUT_PROP_DIRECT on the device (we removed it)
                 // so libinput classifies this as a tablet tool in proximity.
+                // Also assert BTN_TOUCH=0 so a hover sample after a dropped or
+                // cancelled tip-up can never leave the pen tip stuck down.
                 self.emit(EV_KEY, tool, 1)?;
+                self.emit(EV_KEY, BTN_TOUCH, 0)?;
                 self.emit(EV_ABS, ABS_X, x)?;
                 self.emit(EV_ABS, ABS_Y, y)?;
                 self.emit(EV_ABS, ABS_PRESSURE, 0)?;
@@ -712,6 +715,35 @@ impl UInputDevice {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Lift the pen tip in its own frame without leaving proximity.
+    fn inject_pen_tip_up(&mut self) -> Result<()> {
+        self.emit(EV_KEY, BTN_TOUCH, 0)?;
+        self.emit(EV_ABS, ABS_PRESSURE, 0)?;
+        self.syn()
+    }
+}
+
+fn norm_to_abs(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * COORD_MAX as f64).round() as i32
+}
+
+/// Map a 0..=COORD_MAX pen coordinate into an output's fractional slice of the
+/// desktop bounding box without truncating onto a neighboring monitor at the
+/// top or left edge.
+fn project_pointer_coord(origin: f64, span: f64, raw: i32) -> i32 {
+    let u = raw.clamp(0, COORD_MAX) as f64 / COORD_MAX as f64;
+    let lo = (origin * COORD_MAX as f64).ceil().clamp(0.0, COORD_MAX as f64) as i32;
+    let hi = ((origin + span) * COORD_MAX as f64).floor().clamp(0.0, COORD_MAX as f64) as i32;
+    let pos = ((origin + u * span) * COORD_MAX as f64).round() as i32;
+    if lo <= hi {
+        pos.clamp(lo, hi)
+    } else {
+        pos.clamp(0, COORD_MAX)
     }
 }
 
@@ -804,8 +836,30 @@ struct InjectDevices {
 }
 
 impl InjectDevices {
+    /// Release a stuck pen tip without leaving proximity.
+    fn release_pen_tip(&mut self) {
+        if self.pen_state == PenState::Contact {
+            if let Some(ref mut dev) = self.pen {
+                if let Err(e) = dev.inject_pen_tip_up() {
+                    warn!("Failed to release pen tip: {}", e);
+                }
+            }
+            self.pen_state = PenState::Hover(Instant::now());
+        }
+    }
+
     fn release_pen(&mut self) {
         if self.pen_state != PenState::Out {
+            // If the tip is still down (dropped UP, disconnect, or mode switch
+            // mid-stroke), emit tip-up in its own frame first so libinput sees
+            // a clean zero-pressure tip release before proximity-out.
+            if self.pen_state == PenState::Contact {
+                if let Some(ref mut dev) = self.pen {
+                    if let Err(e) = dev.inject_pen_tip_up() {
+                        warn!("Failed to release pen tip: {}", e);
+                    }
+                }
+            }
             if let Some(ref mut dev) = self.pen {
                 if let Err(e) = dev.inject_pen(0, 0, 0, 0, 0, 4, false) {
                     warn!("Failed to release pen: {}", e);
@@ -890,14 +944,10 @@ impl InjectDevices {
             return;
         };
         let target = match self.pointer_area {
-            PointerArea::Region(ox, oy, ow, oh) => {
-                let u = px as f64 / COORD_MAX as f64;
-                let v = py as f64 / COORD_MAX as f64;
-                Some((
-                    ((ox + u * ow) * COORD_MAX as f64) as i32,
-                    ((oy + v * oh) * COORD_MAX as f64) as i32,
-                ))
-            }
+            PointerArea::Region(ox, oy, ow, oh) => Some((
+                project_pointer_coord(ox, ow, px),
+                project_pointer_coord(oy, oh, py),
+            )),
             PointerArea::Direct => Some((px, py)),
             PointerArea::Suppressed => None,
         };
@@ -1871,13 +1921,22 @@ fn handle_event(
             action,
             slot,
         } => {
-            let abs_x = (x * COORD_MAX as f64) as i32;
-            let abs_y = (y * COORD_MAX as f64) as i32;
+            let abs_x = norm_to_abs(x);
+            let abs_y = norm_to_abs(y);
             let abs_pressure = (pressure * 4096.0) as i32;
 
             if let Ok(mut guard) = uinput.lock() {
+                let bit = 1u16 << (slot.min(15) as u16);
                 if action == 0 {
                     guard.expire_pen(Instant::now(), true);
+                } else if action == 1
+                    && (guard.active_slots & bit) == 0
+                    && guard.pen_state == PenState::Contact
+                {
+                    // Older tablet apps emit a touch UP for an inactive slot on
+                    // stylus ACTION_CANCEL instead of a pen UP. Lift the stuck
+                    // pen tip so the compositor does not keep a tablet grab.
+                    guard.release_pen_tip();
                 }
                 let ok = if let Some(ref mut dev) = guard.touch {
                     match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
@@ -1893,7 +1952,6 @@ fn handle_event(
                     false
                 };
                 if ok {
-                    let bit = 1u16 << (slot.min(15) as u16);
                     match action {
                         0 => guard.active_slots |= bit,
                         1 => guard.active_slots &= !bit,
@@ -1911,8 +1969,8 @@ fn handle_event(
             eraser,
             action,
         } => {
-            let abs_x = (x * COORD_MAX as f64) as i32;
-            let abs_y = (y * COORD_MAX as f64) as i32;
+            let abs_x = norm_to_abs(x);
+            let abs_y = norm_to_abs(y);
             note_pen_action(action);
             let abs_pressure = (pressure * 4096.0) as i32;
             // Already degrees, as the tablet computes them. This used to
@@ -1923,7 +1981,14 @@ fn handle_event(
 
             if let Ok(mut guard) = uinput.lock() {
                 if action == 4 {
-                    if matches!(guard.pen_state, PenState::Hover(_) | PenState::Contact) {
+                    if guard.pen_state == PenState::Contact {
+                        // Hover-exit while in contact means the tip-up was
+                        // missed (e.g. Android ACTION_CANCEL). Lift BTN_TOUCH
+                        // immediately instead of holding it through the exit
+                        // grace window.
+                        guard.release_pen_tip();
+                    }
+                    if matches!(guard.pen_state, PenState::Hover(_)) {
                         guard.pen_state = PenState::Exiting(Instant::now());
                     }
                     return;
@@ -2550,5 +2615,122 @@ mod tests {
         let expected_y = ((0.5 + 0.5 * 0.5) * COORD_MAX as f64) as i32;
         assert!((ptr_frames[0][0].2 - expected_x).abs() <= 1);
         assert!((ptr_frames[0][1].2 - expected_y).abs() <= 1);
+    }
+
+    #[test]
+    fn edge_coordinates_cover_full_output_and_handoff_stays_inside_top_bar() {
+        assert_eq!(norm_to_abs(0.0), 0);
+        assert_eq!(norm_to_abs(1.0), COORD_MAX);
+        assert_eq!(norm_to_abs(-0.2), 0);
+        assert_eq!(norm_to_abs(1.2), COORD_MAX);
+        assert_eq!(norm_to_abs(f64::NAN), 0);
+
+        // Tablet output positioned below an upper monitor: (-380, 1080) 1400x920
+        // inside a 5280x2000 desktop spanning [-2560..2720] x [0..2000].
+        let (ox, oy, ow, oh) = (2180.0 / 5280.0, 1080.0 / 2000.0, 1400.0 / 5280.0, 920.0 / 2000.0);
+        let (ptr_dev, ptr_path) = device_over_file("edge-handoff");
+        let mut devs = InjectDevices {
+            touch: None,
+            pen: None,
+            pointer: Some(ptr_dev),
+            mouse: None,
+            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
+            mouse_product: PRODUCT_TOUCHPAD,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: Some((0, 0)),
+            pointer_area: PointerArea::Region(ox, oy, ow, oh),
+            active_slots: 0,
+            pen_state: PenState::Out,
+            pen_button: false,
+        };
+        devs.handoff_pointer();
+        devs.last_pen_pos = Some((COORD_MAX, COORD_MAX));
+        devs.handoff_pointer();
+
+        let f = frames(&ptr_path);
+        let _ = std::fs::remove_file(&ptr_path);
+        assert_eq!(f.len(), 2);
+        // Top-left handoff must not truncate onto the monitor to the left or above.
+        let top_x = -2560.0 + (f[0][0].2 as f64 / COORD_MAX as f64) * 5280.0;
+        let top_y = (f[0][1].2 as f64 / COORD_MAX as f64) * 2000.0;
+        assert!((-380.0..-379.0).contains(&top_x), "got top_x={top_x}");
+        assert!((1080.0..1081.0).contains(&top_y), "got top_y={top_y}");
+        // Bottom-right stays within the output's bottom-right edge.
+        let bot_x = -2560.0 + (f[1][0].2 as f64 / COORD_MAX as f64) * 5280.0;
+        let bot_y = (f[1][1].2 as f64 / COORD_MAX as f64) * 2000.0;
+        assert!(bot_x <= 1020.0 && bot_x > 1019.0, "got bot_x={bot_x}");
+        assert!(bot_y <= 2000.0 && bot_y > 1999.0, "got bot_y={bot_y}");
+    }
+
+    #[test]
+    fn dropped_pen_up_releases_tip_on_hover_exit_cancel_and_disconnect() {
+        // 1. Hover after a missed UP explicitly releases BTN_TOUCH and pressure.
+        let (dev1, p1) = device_over_file("pen-hover-after-down");
+        let u1 = devices_with_pen(dev1);
+        send_pen(&u1, 0);
+        send_pen(&u1, 3);
+        assert!(matches!(u1.lock().unwrap().pen_state, PenState::Hover(_)));
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(f1.len(), 3);
+        assert!(f1[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f1[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+
+        // 2. Hover-exit directly from Contact lifts BTN_TOUCH immediately
+        //    (before the exit grace period) and leaves proximity on expiry.
+        let (dev2, p2) = device_over_file("pen-exit-from-contact");
+        let u2 = devices_with_pen(dev2);
+        send_pen(&u2, 0);
+        send_pen(&u2, 4);
+        assert_eq!(frames(&p2).len(), 3, "tip-up must be emitted immediately on hover-exit from contact");
+        assert!(frames(&p2)[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(frames(&p2)[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(!frames(&p2)[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        {
+            let mut d = u2.lock().unwrap();
+            let PenState::Exiting(at) = d.pen_state else { panic!("expected exiting") };
+            d.expire_pen(at + PEN_EXIT_GRACE, false);
+            assert!(d.pen_state == PenState::Out);
+        }
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(f2.len(), 4);
+        assert!(f2[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+
+        // 3. Spurious Touch UP for an inactive slot (older APK ACTION_CANCEL)
+        //    releases a stuck pen tip and lets hover proximity expire.
+        let (dev3, p3) = device_over_file("pen-cancel-touch-up");
+        let u3 = devices_with_pen(dev3);
+        let (mode_tx, _) = watch::channel(false);
+        send_pen(&u3, 0);
+        handle_event(
+            InputEvent::Touch { x: 0.5, y: 0.01, pressure: 0.0, action: 1, slot: 0 },
+            &u3, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+        );
+        {
+            let mut d = u3.lock().unwrap();
+            let PenState::Hover(at) = d.pen_state else { panic!("expected hover after cancel") };
+            d.expire_pen(at + PEN_HOVER_TIMEOUT, false);
+            assert!(d.pen_state == PenState::Out);
+        }
+        let f3 = frames(&p3);
+        let _ = std::fs::remove_file(&p3);
+        assert_eq!(f3.len(), 4);
+        assert!(f3[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && f3[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(f3[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+
+        // 4. Forced release_pen() from Contact splits tip-up from proximity-out.
+        let (dev4, p4) = device_over_file("pen-release-from-contact");
+        let u4 = devices_with_pen(dev4);
+        send_pen(&u4, 0);
+        u4.lock().unwrap().release_pen();
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(f4.len(), 4, "down (2) + tip-up (1) + proximity-out (1)");
+        assert!(f4[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && f4[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(!f4[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f4[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
     }
 }

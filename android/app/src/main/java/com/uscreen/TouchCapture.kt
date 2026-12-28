@@ -376,9 +376,17 @@ class TouchCapture {
                 }
                 for (i in 0 until pointerCount) {
                     if (isPalm(event, i)) continue
-                    sendTouch(event.getX(i) / vw,
-                        event.getY(i) / vh,
-                        0.0, 1, slotOf(event, i))
+                    if (isPenLike(event, i)) {
+                        notePenActivity(vw, vh)
+                        sendPenEvent(event, i, 1, vw, vh)
+                    } else {
+                        val slot = slotOf(event, i)
+                        if (downSlots.remove(slot)) {
+                            sendTouch(event.getX(i) / vw,
+                                event.getY(i) / vh,
+                                0.0, 1, slot)
+                        }
+                    }
                 }
             }
         }
