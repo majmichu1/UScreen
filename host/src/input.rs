@@ -797,6 +797,111 @@ enum PointerArea {
     Suppressed,
 }
 
+/// Some styluses (notably USI 2.0 pens with a rear eraser) report 8-bit
+/// (`0..=255`) or zero contact pressure on a 12-bit (`0..=4095`) pressure
+/// axis. Android normalizes by the device-wide 4095 maximum, leaving the
+/// eraser capped at ~6.2% (`255/4096`) or 0% (clamped to `1/4096`), which
+/// makes pressure-sensitive erasers draw a hairline stroke.
+///
+/// Detect those capped erasers from repeated contact samples and rescale them
+/// onto `1..=PEN_PRESSURE_MAX`, while leaving full-range pressure erasers
+/// untouched.
+const ERASER_8BIT_MIN: i32 = 254;
+const ERASER_8BIT_MAX: i32 = 256;
+const ERASER_CALIBRATION_SAMPLES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EraserPressureMode {
+    Unknown {
+        eight_bit_streak: u8,
+        eight_bit_peak: i32,
+        zero_streak: u8,
+    },
+    FullRange,
+    EightBit { ceiling: i32 },
+    NoPressure,
+}
+
+impl EraserPressureMode {
+    const fn new() -> Self {
+        Self::Unknown {
+            eight_bit_streak: 0,
+            eight_bit_peak: 0,
+            zero_streak: 0,
+        }
+    }
+
+    fn normalize(&mut self, raw: i32) -> i32 {
+        let p = raw.clamp(0, PEN_PRESSURE_MAX);
+        // Any sample above the 8-bit ceiling proves a real full-range eraser.
+        if p > ERASER_8BIT_MAX {
+            *self = Self::FullRange;
+            return p;
+        }
+
+        match *self {
+            Self::FullRange => p,
+            Self::EightBit { ceiling } => {
+                let c = ceiling.max(p).max(1);
+                if c != ceiling {
+                    *self = Self::EightBit { ceiling: c };
+                }
+                if p == 0 {
+                    0
+                } else {
+                    ((p as i64 * PEN_PRESSURE_MAX as i64 + (c as i64 / 2)) / c as i64)
+                        .clamp(1, PEN_PRESSURE_MAX as i64) as i32
+                }
+            }
+            Self::NoPressure => {
+                if p == 0 {
+                    PEN_PRESSURE_MAX
+                } else {
+                    *self = Self::new();
+                    self.normalize(p)
+                }
+            }
+            Self::Unknown {
+                mut eight_bit_streak,
+                mut eight_bit_peak,
+                mut zero_streak,
+            } => {
+                if (ERASER_8BIT_MIN..=ERASER_8BIT_MAX).contains(&p) {
+                    eight_bit_streak = eight_bit_streak.saturating_add(1);
+                    eight_bit_peak = eight_bit_peak.max(p);
+                    zero_streak = 0;
+                    if eight_bit_streak >= ERASER_CALIBRATION_SAMPLES {
+                        let ceiling = eight_bit_peak;
+                        info!(
+                            "Eraser pressure capped at {}/{} — rescaling eraser to full range",
+                            ceiling, PEN_PRESSURE_MAX
+                        );
+                        *self = Self::EightBit { ceiling };
+                        return self.normalize(p);
+                    }
+                } else if p == 0 {
+                    zero_streak = zero_streak.saturating_add(1);
+                    eight_bit_streak = 0;
+                    if zero_streak >= ERASER_CALIBRATION_SAMPLES {
+                        info!("Eraser reports zero contact pressure — using full pressure for eraser strokes");
+                        *self = Self::NoPressure;
+                        return PEN_PRESSURE_MAX;
+                    }
+                } else {
+                    eight_bit_streak = 0;
+                    zero_streak = 0;
+                }
+                *self = Self::Unknown {
+                    eight_bit_streak,
+                    eight_bit_peak,
+                    zero_streak,
+                };
+                p
+            }
+        }
+    }
+}
+
 /// The pair of virtual input devices backing one tablet connection.
 struct InjectDevices {
     touch: Option<UInputDevice>,
@@ -830,6 +935,11 @@ struct InjectDevices {
     /// (DOWN received, no matching UP yet). Bit N → slot N, up to slot 15.
     active_slots: u16,
     pen_state: PenState,
+    /// Active tablet tool key (`BTN_TOOL_PEN` or `BTN_TOOL_RUBBER`) while in
+    /// proximity, so switching ends leaves proximity cleanly first.
+    active_pen_tool: Option<u16>,
+    /// Rescales 8-bit/zero-pressure rear erasers onto `0..=PEN_PRESSURE_MAX`.
+    eraser_pressure: EraserPressureMode,
     /// S Pen side button currently held (BTN_STYLUS). Tracked so a held
     /// button is released cleanly if the connection drops.
     pen_button: bool,
@@ -867,6 +977,7 @@ impl InjectDevices {
             }
             self.pen_state = PenState::Out;
         }
+        self.active_pen_tool = None;
         if self.pen_button {
             if let Some(ref mut dev) = self.pen {
                 let _ = dev.emit(EV_KEY, BTN_STYLUS, 0);
@@ -1483,6 +1594,8 @@ impl InputServer {
                 last_pen_pos: None,
                 active_slots: 0,
                 pen_state: PenState::Out,
+                active_pen_tool: None,
+                eraser_pressure: EraserPressureMode::new(),
                 pen_button: false,
                 pointer_area: if crate::hyprland::active() {
                     PointerArea::Suppressed
@@ -1505,6 +1618,8 @@ impl InputServer {
             last_pen_pos: None,
             active_slots: 0,
             pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: false,
             pointer_area: if crate::hyprland::active() {
                 PointerArea::Suppressed
@@ -1874,6 +1989,7 @@ async fn handle_connection(
     // unstoppable scrolling.
     if let Ok(mut guard) = uinput.lock() {
         guard.release_all();
+        guard.eraser_pressure = EraserPressureMode::new();
     }
 
     Ok(())
@@ -1972,7 +2088,11 @@ fn handle_event(
             let abs_x = norm_to_abs(x);
             let abs_y = norm_to_abs(y);
             note_pen_action(action);
-            let abs_pressure = (pressure * 4096.0) as i32;
+            let abs_pressure = if pressure.is_finite() {
+                (pressure.clamp(0.0, 1.0) * PEN_PRESSURE_MAX as f64).round() as i32
+            } else {
+                0
+            };
             // Already degrees, as the tablet computes them. This used to
             // multiply by 180/π on the assumption they were radians, which
             // squashed a pen laid flat at 90° down to 57°.
@@ -1993,8 +2113,35 @@ fn handle_event(
                     }
                     return;
                 }
+                let tool = if eraser { BTN_TOOL_RUBBER } else { BTN_TOOL_PEN };
+                if matches!(action, 0 | 2 | 3)
+                    && guard.active_pen_tool.is_some_and(|prev| prev != tool)
+                {
+                    // Leave proximity with the old tool in its own frame so
+                    // libinput never sees BTN_TOOL_PEN and BTN_TOOL_RUBBER
+                    // asserted at the same time.
+                    guard.release_pen();
+                }
+                let effective_pressure = if eraser && matches!(action, 0 | 2) {
+                    guard.eraser_pressure.normalize(abs_pressure)
+                } else {
+                    abs_pressure
+                };
+                let inject_action = if action == 2 && guard.active_pen_tool != Some(tool) {
+                    0
+                } else {
+                    action
+                };
                 let ok = if let Some(ref mut dev) = guard.pen {
-                    match dev.inject_pen(abs_x, abs_y, abs_pressure, tilt_x_deg, tilt_y_deg, action, eraser) {
+                    match dev.inject_pen(
+                        abs_x,
+                        abs_y,
+                        effective_pressure,
+                        tilt_x_deg,
+                        tilt_y_deg,
+                        inject_action,
+                        eraser,
+                    ) {
                         Ok(_) => true,
                         Err(e) => { warn!("Failed to inject pen: {}", e); false }
                     }
@@ -2010,6 +2157,7 @@ fn handle_event(
                     // Lift included: its position is the last the pen was seen at.
                     if matches!(action, 0..=3) {
                         guard.last_pen_pos = Some((abs_x, abs_y));
+                        guard.active_pen_tool = Some(tool);
                     }
                     match action {
                         0 | 2 => guard.pen_state = PenState::Contact,
@@ -2214,6 +2362,8 @@ mod tests {
             pointer_area: PointerArea::Direct,
             active_slots: 0,
             pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: false,
         }))
     }
@@ -2569,6 +2719,8 @@ mod tests {
             pointer_area: PointerArea::Region(0.0, 0.0, 1.0, 1.0), // eDP-1 in pen-only mode
             active_slots: 0,
             pen_state: PenState::Contact,
+            active_pen_tool: Some(BTN_TOOL_PEN),
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: true,
         };
 
@@ -2643,6 +2795,8 @@ mod tests {
             pointer_area: PointerArea::Region(ox, oy, ow, oh),
             active_slots: 0,
             pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: false,
         };
         devs.handoff_pointer();
@@ -2732,5 +2886,111 @@ mod tests {
         assert!(f4[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && f4[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
         assert!(!f4[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
         assert!(f4[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+    }
+
+    #[test]
+    fn capped_eraser_pressure_rescales_without_affecting_full_range_or_pen_tip() {
+        let send = |devices: &Arc<std::sync::Mutex<InjectDevices>>, pressure: f64, eraser: bool, action: u8| {
+            let (mode_tx, _) = watch::channel(false);
+            handle_event(
+                InputEvent::Pen {
+                    x: 0.5, y: 0.5, pressure, tilt_x: 0.0, tilt_y: 0.0, eraser, action,
+                },
+                devices, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+            );
+        };
+        let pressure_of = |frame: &Vec<(u16, u16, i32)>| {
+            frame.iter().find(|e| e.0 == EV_ABS && e.1 == ABS_PRESSURE).map(|e| e.2)
+        };
+
+        // 1. 8-bit (0..255) eraser on a 12-bit (0..4095) axis: calibrates after
+        //    3 ceiling samples, preserves proportional lift-off decay, and starts
+        //    subsequent strokes at full pressure immediately.
+        let (dev1, p1) = device_over_file("eraser-8bit");
+        let u1 = devices_with_pen(dev1);
+        send(&u1, 255.0 / 4095.0, true, 0); // down (2 frames)
+        send(&u1, 255.0 / 4095.0, true, 2); // move 2
+        send(&u1, 255.0 / 4095.0, true, 2); // move 3 -> calibrated to EightBit(255)
+        send(&u1, 223.0 / 4095.0, true, 2); // lift-off decay (~87.5%)
+        send(&u1, 195.0 / 4095.0, true, 2); // lift-off decay (~76.5%)
+        send(&u1, 0.0, true, 1);            // up
+        send(&u1, 255.0 / 4095.0, true, 0); // second stroke down (2 frames)
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(pressure_of(&f1[3]), Some(PEN_PRESSURE_MAX), "calibrated 0xff reaches full pressure");
+        assert_eq!(pressure_of(&f1[4]), Some(3582), "0xdf scales proportionally");
+        assert_eq!(pressure_of(&f1[5]), Some(3132), "0xc3 scales proportionally");
+        assert_eq!(pressure_of(&f1[6]), Some(0), "lift stays zero");
+        assert_eq!(pressure_of(&f1[8]), Some(PEN_PRESSURE_MAX), "next stroke starts at full pressure");
+
+        // 2. Zero-pressure binary eraser escalates to full pressure while
+        //    keeping lift/hover at 0.
+        let (dev2, p2) = device_over_file("eraser-zero");
+        let u2 = devices_with_pen(dev2);
+        send(&u2, 0.0, true, 0);
+        send(&u2, 0.0, true, 2);
+        send(&u2, 0.0, true, 2); // 3rd zero sample -> NoPressure
+        send(&u2, 0.0, true, 1); // up stays 0
+        send(&u2, 0.0, true, 3); // hover stays 0
+        send(&u2, 0.0, true, 0); // next stroke starts at full pressure
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(pressure_of(&f2[3]), Some(PEN_PRESSURE_MAX));
+        assert_eq!(pressure_of(&f2[4]), Some(0));
+        assert_eq!(pressure_of(&f2[5]), Some(0));
+        assert_eq!(pressure_of(&f2[7]), Some(PEN_PRESSURE_MAX));
+
+        // 3. Real full-range pressure eraser passes through untouched, even
+        //    if it later touches lightly around 255/4095.
+        let (dev3, p3) = device_over_file("eraser-fullrange");
+        let u3 = devices_with_pen(dev3);
+        send(&u3, 0.5, true, 0);
+        for _ in 0..4 {
+            send(&u3, 255.0 / 4095.0, true, 2);
+        }
+        let f3 = frames(&p3);
+        let _ = std::fs::remove_file(&p3);
+        assert_eq!(pressure_of(&f3[1]), Some(2048));
+        assert_eq!(pressure_of(&f3[5]), Some(255), "full-range eraser must never rescale");
+
+        // 4. Pen tip (eraser=false) is never rescaled.
+        let (dev4, p4) = device_over_file("pen-tip-no-rescale");
+        let u4 = devices_with_pen(dev4);
+        send(&u4, 255.0 / 4095.0, false, 0);
+        for _ in 0..4 {
+            send(&u4, 255.0 / 4095.0, false, 2);
+        }
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(pressure_of(&f4[5]), Some(255), "pen tip must never rescale");
+    }
+
+    #[test]
+    fn switching_between_pen_and_eraser_emits_proximity_out_first() {
+        let (dev, path) = device_over_file("pen-eraser-switch");
+        let u = devices_with_pen(dev);
+        let (mode_tx, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+
+        // Pen tip enters proximity and lifts (stays hovering with BTN_TOOL_PEN=1).
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, eraser: false, action: 0 },
+            &u, &None, &mode_tx, &latency,
+        );
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, eraser: false, action: 1 },
+            &u, &None, &mode_tx, &latency,
+        );
+        // Immediately switch to eraser hover before proximity times out.
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, eraser: true, action: 3 },
+            &u, &None, &mode_tx, &latency,
+        );
+
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 5, "pen down (2) + pen up (1) + proximity-out (1) + eraser hover (1)");
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)) && f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[4].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
     }
 }
