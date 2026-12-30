@@ -3,6 +3,10 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Unreleased
+
+- The settings window no longer freezes (and is no longer reported as not responding) while it is on a hidden workspace, or while it starts, stops or restarts the daemon, changes autostart or waits for the setup password.
+
 ## 1.2.22 — 2026-12-20
 
 - `uscreen doctor` now compares the version of the app on the tablet with the host and warns when they differ. An old host with a newer app does not understand its messages, which showed up as a laggy pen.
