@@ -258,8 +258,7 @@ pub struct CaptureManager {
     /// Set by the stream server when a client attaches. The in-process encoder
     /// turns the next frame into a keyframe, so a client joining an idle screen
     /// gets a picture immediately instead of waiting for the scheduled one.
-    /// The CLI encoder has no way to honour this.
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
+    /// The CLI encoder cannot do that; see `KeyframeRequests`.
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -268,6 +267,26 @@ fn vaapi_filter(ten_bit: bool) -> &'static str {
         "format=p010,hwupload"
     } else {
         "format=nv12,hwupload"
+    }
+}
+
+/// Brings the FFmpeg CLI's next scheduled keyframe forward: the helper repeats a
+/// still picture at full rate for one keyframe interval.
+#[cfg(not(feature = "inproc-encoder"))]
+struct KeyframeRequests {
+    wanted: Arc<std::sync::atomic::AtomicBool>,
+    helper_pid: Option<u32>,
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+impl KeyframeRequests {
+    fn forward(&self) {
+        if !self.wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(pid) = self.helper_pid {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) };
+        }
     }
 }
 
@@ -305,7 +324,6 @@ impl CaptureManager {
 
     /// Shared with the stream server so a connecting client can ask for a
     /// keyframe rather than waiting for one.
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     pub fn idr_request_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.idr_wanted.clone()
     }
@@ -1194,8 +1212,12 @@ impl CaptureManager {
                         .ok_or_else(|| anyhow::anyhow!("Encoder has no stdout"))?;
                     let (tx2, cc, lat) =
                         (tx.clone(), self.codec_config.clone(), self.latency.clone());
+                    let keyframes = KeyframeRequests {
+                        wanted: self.idr_wanted.clone(),
+                        helper_pid: self.helper_child.as_ref().and_then(|h| h.id()),
+                    };
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    tokio::spawn(async move { Self::read_loop(stdout, tx2, cc, lat, codec).await })
+                    tokio::spawn(async move { Self::read_loop(stdout, tx2, cc, lat, codec, keyframes).await })
                 }
                 #[cfg(feature = "inproc-encoder")]
                 {
@@ -1421,6 +1443,7 @@ impl CaptureManager {
         codec_config: Arc<Mutex<Option<Bytes>>>,
         latency: crate::latency::LatencyTracker,
         codec: Codec,
+        keyframes: KeyframeRequests,
     ) -> Result<()> {
         let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
@@ -1441,6 +1464,7 @@ impl CaptureManager {
             }
 
             total += n as u64;
+            keyframes.forward();
 
             let access_units: Vec<VideoPacket> = avi
                 .push(&buf[..n])?

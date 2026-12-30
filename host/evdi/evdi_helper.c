@@ -138,6 +138,20 @@ static int g_empty_n = 0;               /* grabs that returned no damaged rects 
 static int g_pipeline = 1;
 static volatile long long g_last_request_ms = 0;
 
+/* SIGUSR1: a tablet joined and needs a keyframe, which the ffmpeg CLI makes
+   only once per `fps` frames. At the idle rate that is many seconds of black,
+   so repeat the still picture at full rate until one is due. */
+static _Atomic int g_repeat_frames = 0;
+
+static void handle_repeat(int sig) {
+    (void)sig;
+    g_repeat_frames = g_fps + 2;
+}
+
+static long long keepalive_ms(void) {
+    return g_repeat_frames > 0 ? 1000 / (g_fps > 0 ? g_fps : 60) : IDLE_KEEPALIVE_MS;
+}
+
 static void handle_signal(int sig) {
     (void)sig;
     g_running = 0;
@@ -845,7 +859,7 @@ static void *writer_thread(void *arg) {
         while (g_running && (!g_buffers_ready || !g_latest_valid)) {
             long wait_ns = period_ns;
             if (have_frame && g_buffers_ready && frame_generation == g_mode_generation) {
-                long long remaining_ms = IDLE_KEEPALIVE_MS - (now_ms() - g_last_write_ms);
+                long long remaining_ms = keepalive_ms() - (now_ms() - g_last_write_ms);
                 if (remaining_ms <= 0) break;
                 wait_ns = (long)(remaining_ms * 1000000LL);
             }
@@ -893,11 +907,12 @@ static void *writer_thread(void *arg) {
            transmit no new information. The occasional keepalive keeps the
            encoder and the client's read timeout alive. */
         long long now_ms_write = now_ms();
-        if (!have_frame || (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS)) {
+        if (!have_frame || (!fresh && (now_ms_write - g_last_write_ms) < keepalive_ms())) {
             pthread_mutex_unlock(&g_swap_mutex);
             continue;
         }
         g_last_write_ms = now_ms_write;
+        if (g_repeat_frames > 0) g_repeat_frames--;
         int size = g_packed_size;
         unsigned char *frame = g_write;
         g_write = NULL;  /* Owned by this write, even if the mode changes. */
@@ -1204,6 +1219,8 @@ int main(int argc, char *argv[]) {
     sa.sa_handler = handle_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = handle_repeat;
+    sigaction(SIGUSR1, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     /* Reuse an existing EVDI device if one is free (e.g. from a previous
