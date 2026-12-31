@@ -29,6 +29,10 @@ please add yours.
 | Ubuntu 22.04 LTS | not stated | AMD Ryzen 7 PRO, `libx264` | works with a Lenovo Tab M10 Plus (3rd gen) (1.2.15, `.deb`); the reporter set 30 fps for smooth use | [issue #62](https://github.com/majmichu1/UScreen/issues/62) |
 | Garuda Linux (KDE Lite) | KDE Plasma | AMD Ryzen 9 5900X, `libx264` | works with an NVIDIA Shield Tablet on LineageOS 15.1 (1.2.15); encode→display p50 89 ms, p95 127 ms | [issue #63](https://github.com/majmichu1/UScreen/issues/63) |
 | Q4OS Andromeda | KDE Plasma 6.2 | `h264_vaapi` | works with a Lenovo Idea Tab Plus (Android 16, Tab Pen Plus) on the same laptop as #17 (1.2.15); 1920x1200 at 60 fps gave about 250 ms, 2560x1600 at 90 fps was too slow | [issue #66](https://github.com/majmichu1/UScreen/issues/66) |
+| Linux Mint 22.3 | Cinnamon (X11) | NVIDIA RTX 5050, `h264_nvenc` | works with a Lenovo tablet (Android 13) used for handwritten notes (1.2.15, `.deb`); evdi built from source for kernel 7.0 | [issue #61](https://github.com/majmichu1/UScreen/issues/61) |
+| openSUSE Tumbleweed | KDE Plasma 6.8.4 | NVIDIA GTX 1060, HEVC NVENC | works with a Galaxy Tab S7+ (Android 13, S Pen) (1.2.22, `.rpm`); the reported latency is about 1 s, not explained yet | [issue #102](https://github.com/majmichu1/UScreen/issues/102) |
+| NixOS 26.11 (CachyOS kernel) | KDE Plasma 6.8.4, Wayland | NVIDIA RTX 4090, `h264_nvenc` | works with a Galaxy Tab S12 Ultra (Android 17, S Pen), built from source with a manual setup (1.2.22); encode→ack p50 24 ms. HEVC NVENC fell behind and froze | [issue #104](https://github.com/majmichu1/UScreen/issues/104) |
+| Ubuntu 26.04.1 LTS | not stated | NVIDIA, `h264_nvenc` | works with a Galaxy Tab S8+ (1.2.22, `.deb`) | [issue #109](https://github.com/majmichu1/UScreen/issues/109) |
 
 Requirements that follow from the design:
 
@@ -84,6 +88,9 @@ Requirements that follow from the design:
 | Lenovo Tab4 8 Plus (TB-8704F) | 11 | — | works on Fedora 44 Cinnamon | [issue #46](https://github.com/majmichu1/UScreen/issues/46) |
 | Lenovo TB-X306F | 10 | — | works on Fedora 45 KDE | [issue #78](https://github.com/majmichu1/UScreen/issues/78) |
 | Samsung Galaxy Tab S11 | 17 | S Pen | works on CachyOS KDE Plasma | [issue #91](https://github.com/majmichu1/UScreen/issues/91) |
+| Samsung Galaxy Tab S7+ | 13 | S Pen | works on openSUSE Tumbleweed KDE | [issue #102](https://github.com/majmichu1/UScreen/issues/102) |
+| Samsung Galaxy Tab S12 Ultra | 17 | S Pen | works on NixOS KDE | [issue #104](https://github.com/majmichu1/UScreen/issues/104) |
+| Samsung Galaxy Tab S8+ | — | — | works on Ubuntu 26.04.1 | [issue #109](https://github.com/majmichu1/UScreen/issues/109) |
 | CachyOS | KDE Plasma 6.8.4, Wayland | Intel Arc B390 (integrated), `h264_vaapi` | works with a Galaxy Tab S11 (Android 17, S Pen) (1.2.20, `.tar.gz`) | [issue #91](https://github.com/majmichu1/UScreen/issues/91) |
 | CachyOS | KDE Plasma 6.8.3, Wayland | Intel (Raptor Lake) iGPU, `h264_vaapi` | works with a Galaxy Tab S7 (Android 13, S Pen) (1.2.16); encode→display p50 about 127 ms, p95 about 135 ms; about 10 s to connect after start | [issue #68](https://github.com/majmichu1/UScreen/issues/68) |
 | Linux Mint 22.3 | i3 (X11) | AMD Radeon 680M, `h264_vaapi` | works with a Google Pixel 8a (Android 17, touch only) (1.2.19), after building evdi 1.15.1 for kernel 7.0.0; encode→display p50 about 20 ms at 2400x1080 60 fps | [issue #72](https://github.com/majmichu1/UScreen/issues/72) |
