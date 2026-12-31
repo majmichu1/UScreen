@@ -297,6 +297,51 @@ static void fifo_keepalive(void) {
     g_capture_fifo_fd = -1;
 }
 
+static int drain_frames(int fd, int ms, int enough) {
+    unsigned char bytes[4096];
+    int total = 0;
+    long long started = now_ms();
+    while (now_ms() - started < ms && total < enough * g_packed_size) {
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        if (poll(&pfd, 1, 10) <= 0) continue;
+        ssize_t n = read(fd, bytes, sizeof(bytes));
+        if (n > 0) total += (int)n;
+    }
+    return total / g_packed_size;
+}
+
+/* A joining tablet must reach the next keyframe, `fps` frames away, in about a
+   second even though nothing on screen changes. */
+static void repeat_for_keyframe(void) {
+    mode(4, 4, FOURCC('X','R','2','4'));
+    black_frame();
+    int fds[2];
+    assert(pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0);
+    g_capture_fifo_fd = fds[1];
+    g_running = 1;
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    int idle = drain_frames(fds[0], 500, 1000);
+    handle_repeat(SIGUSR1);
+    int burst = drain_frames(fds[0], 2500, g_fps);
+    drain_frames(fds[0], 200, 1000); /* the last few of the burst */
+    int after = drain_frames(fds[0], 500, 1000);
+    printf("FIFO: %d idle frames, %d after a keyframe request, then %d\n", idle, burst, after);
+    assert(idle <= 6);
+    assert(burst >= g_fps && "one keyframe interval must pass at full rate");
+    assert(after <= 6 && "the burst must end");
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    pthread_cond_broadcast(&g_frame_ready);
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    close(fds[0]); close(fds[1]);
+    g_capture_fifo_fd = -1;
+}
+
 static void no_reference_memory(void) {
     mode(4, 4, FOURCC('X','R','2','4'));
     black_frame();
@@ -330,6 +375,7 @@ int main(int argc, char **argv) {
         vectorized_colour_blocks();
     }
     fifo_keepalive();
+    repeat_for_keyframe();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
