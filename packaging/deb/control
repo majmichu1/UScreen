@@ -5,6 +5,7 @@ Priority: optional
 Architecture: amd64
 Depends: ffmpeg, adb | android-tools-adb, libdrm2
 Recommends: evdi-dkms
+Suggests: scrcpy, v4l2loopback-dkms, v4l2loopback-utils
 Maintainer: majmichu1 <157926347+majmichu1@users.noreply.github.com>
 Homepage: https://github.com/majmichu1/UScreen
 Description: Android tablet as a USB second display and graphics tablet

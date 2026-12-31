@@ -12,6 +12,7 @@ if [ "$1" = "configure" ]; then
     modprobe uinput 2>/dev/null || true
     udevadm control --reload 2>/dev/null || true
     udevadm trigger --name-match=uinput 2>/dev/null || true
+    udevadm trigger --name-match=v4l2loopback 2>/dev/null || true
     # The desktop caches icon lookups by directory mtime; touch the theme so
     # the new icon shows up in menus without a logout.
     touch /usr/share/icons/hicolor 2>/dev/null || true

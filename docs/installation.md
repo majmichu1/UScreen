@@ -68,6 +68,9 @@ something is.
 - `/etc/modprobe.d/uscreen-evdi.conf` with `options evdi initial_device_count=2`
 - `/etc/modules-load.d/uscreen.conf` loading `evdi` and `uinput`
 - a udev rule opening `/dev/uinput` to the logged-in user
+- a udev rule opening `/dev/v4l2loopback` (v4l2loopback's control node) to the
+  logged-in user, used only by the optional webcam; v4l2loopback itself is
+  neither installed nor loaded unless you do it
 - a systemd *user* unit (never a system service, never root)
 
 See [SECURITY.md](../SECURITY.md) for the reasoning and for a complete
