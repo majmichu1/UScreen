@@ -81,6 +81,9 @@ help the next Linux user find it.
 | Linux Mint 22.3, i3 (X11), AMD | Google Pixel 8a | works — touch only; needed evdi built for the running kernel ([report](https://github.com/majmichu1/UScreen/issues/72)) |
 | CachyOS, KDE Plasma Wayland, Intel | Galaxy Tab S7, S Pen | works — higher latency on this setup (~127 ms) ([report](https://github.com/majmichu1/UScreen/issues/68)) |
 | Omarchy, Hyprland, Intel | Galaxy Tab S7+, S Pen | works — over USB ([report](https://github.com/majmichu1/UScreen/issues/56)) |
+| Ubuntu 26.04.1, NVIDIA | Galaxy Tab S8+ | works — 1.2.22 `.deb` ([report](https://github.com/majmichu1/UScreen/issues/109)) |
+| Linux Mint 22.3, Cinnamon (X11), NVIDIA RTX 5050 | Lenovo, Android 13 | works — used for handwritten notes ([report](https://github.com/majmichu1/UScreen/issues/61)) |
+| NixOS 26.11, KDE Plasma Wayland, NVIDIA RTX 4090 | Galaxy Tab S12 Ultra, S Pen | works with H.264 — built from source ([report](https://github.com/majmichu1/UScreen/issues/104)) |
 | Debian 12 · Fedora 42 · openSUSE Tumbleweed | — | packages install and run (container-tested, no tablet) |
 
 Any Android 8.1+ tablet with a hardware H.264 decoder should work — the
