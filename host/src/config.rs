@@ -166,6 +166,10 @@ pub struct FileConfig {
     /// own auto-rotate setting (locked rotation stays put). GNOME on Wayland
     /// only for now; elsewhere it does nothing.
     pub follow_rotation: bool,
+    /// The tablet's cameras as webcams of this computer, listed in every
+    /// app like a monitor's built-in webcam and turned on only while an app
+    /// uses them. Needs scrcpy and v4l2loopback; off by default.
+    pub webcam: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,
     pub video_port: u16,
@@ -196,6 +200,7 @@ impl Default for FileConfig {
             tablets: std::collections::HashMap::new(),
             pointer_handoff: true,
             follow_rotation: false,
+            webcam: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,

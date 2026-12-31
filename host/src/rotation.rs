@@ -113,7 +113,7 @@ pub struct Orientation {
 }
 
 /// Ask the tablet `serial_rx` names how it is held, every `POLL`, and publish
-/// each reading, for `follow_screen` to act on.
+/// each reading: one `adb shell` feeds both the screen and the webcams.
 /// `None` while no tablet is connected.
 pub async fn watch(
     mut serial_rx: watch::Receiver<Option<String>>,
