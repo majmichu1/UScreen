@@ -32,13 +32,19 @@
 7. **Latency loop.** Every frame carries a sequence number; the app echoes it
    when the frame reaches the screen, and the daemon logs p50/p95 end-to-end.
 
+8. **Sound** (`audio`, off by default). A PipeWire client process provides the
+   output "Tablet (UScreen)" and writes what is played into it to a FIFO. The
+   daemon sends that on a third port, and the app plays it through an
+   AudioTrack. Nothing is compressed. Late sound is skipped, not queued: on
+   the computer when the socket is full, on the tablet when too much waits.
+
 ## Processes
 
 - `uscreen` — the daemon: adb monitor, per-tablet sessions, tray icon, config.
 - `evdi_helper` — one per tablet slot, owns one EVDI card.
 - `ffmpeg` — one per slot (unless built with the in-process encoder).
-- `pipewire` — only with `audio = true` and a tablet attached: a client process
-  with the Roc sink, not the session's own PipeWire.
+- `pipewire` — only with `audio` on and a tablet attached: a client process with
+  the sound output, not the session's own PipeWire.
 - `uscreen-gui` — optional settings window, talks to the daemon through the
   config file and the PID file.
 
@@ -50,10 +56,16 @@
 (SPS/PPS, plus VPS for HEVC), type 1 is a frame with a `u32` sequence number
 before the Annex B data.
 
+**Sound (TCP, loopback, `audio_port` 8898; always 8898 on the tablet).** The
+client first sends the session token, as for video. Then the server sends bare
+samples without framing: 48 kHz, stereo, signed 16 bit little endian. One
+client at a time; a new one replaces the old.
+
 **Input (WebSocket, loopback, port 8891 + 2·slot).** JSON messages. The first
 must be `{"type":"auth","token":"…"}`; the server then replies with a greeting
-`{"status":"connected","width":…,"height":…,"codec":"h264"|"hevc","pen_only":bool}`
-and repeats it whenever the mode changes. Client messages:
+`{"status":"connected","width":…,"height":…,"codec":"h264"|"hevc","pen_only":bool,"audio":bool}`
+and repeats it whenever one of these changes; `audio` says whether there is
+sound to connect to. Client messages:
 
 ```json
 {"type":"touch","x":0.5,"y":0.3,"pressure":1.0,"action":0,"slot":0}
@@ -71,6 +83,5 @@ button down/up.
 ## Security model
 
 Loopback-only ports, a per-run random token required before any data flows,
-private runtime directory for the FIFO and token, no network traffic except an
-optional update check and the optional sound (`audio`, off by default), which
-goes to the tablet's Wi-Fi address unencrypted and without the token. Details and threat model in [SECURITY.md](../SECURITY.md).
+private runtime directory for the FIFOs and token, no network traffic except an
+optional update check. Details and threat model in [SECURITY.md](../SECURITY.md).

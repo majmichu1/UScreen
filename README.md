@@ -35,8 +35,7 @@ Ubuntu/Debian, Arch Linux and openSUSE.
 - **Plug in and it works.** The daemon starts with your desktop, finds the
   tablet over adb, launches the app on it and sizes the display to its panel.
 - **Private by construction.** Loopback-only ports guarded by a per-session
-  token, no telemetry, no account. The one exception is the optional sound, off
-  by default, which goes over your network unencrypted. See [SECURITY.md](SECURITY.md).
+  token, no telemetry, no account. See [SECURITY.md](SECURITY.md).
 - **Honest about its edges.** Wi-Fi is a fallback and the stutter is
   [quantified](docs/benchmarks.md#usb-vs-wi-fi-h264-quiet-link); KDE gets the
   full automation, other desktops get the display and manual mapping.
@@ -166,17 +165,11 @@ settings from the computer.
 - **Sound** — `audio = true` (or *Play this computer's sound on the tablet* in
   the GUI, or *Sound on the tablet* in the tray menu; off by default) adds a
   sound output, "Tablet (UScreen)", while a tablet is attached. Pick it in
-  your desktop's sound settings like any other output. It is sent with
-  PipeWire's Roc module, so it needs PipeWire with that module on the
-  computer (`pipewire-roc` on Arch, `pipewire-module-roc` on Fedora), the
-  [Roc Droid](https://github.com/roc-streaming/roc-droid) app on the tablet
-  set to receive, and the tablet on the same network: sound goes over Wi-Fi
-  even when the picture goes over the cable. The daemon asks the tablet for
-  its Wi-Fi address each time it attaches, so a new address from the router is
-  followed by itself; without a Wi-Fi address there is no sound.
-  `uscreen doctor` checks these. **The sound is not encrypted and not covered by
-  the session token**: anyone on that network can listen in
-  ([details](SECURITY.md#the-exception-sound-on-the-tablet)).
+  your desktop's sound settings like any other output; the UScreen app plays
+  it while it is open. It goes through adb like the picture, needs PipeWire on
+  the computer, and about 1.5 Mbit/s. With several tablets the first one gets
+  it. Over Wi-Fi the delay grows, up to about a third of a second, as far as
+  the link needs it to play without gaps.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is
@@ -232,8 +225,7 @@ Other desktops get the display and the stream; mapping is manual there.
 
 **Is anything sent to the cloud?** No. Screen and input data never leave the
 cable; the only outbound request is an optional version check against GitHub
-(`check_updates = false` turns it off). The optional sound, off by default, goes
-over your own network to the tablet, unencrypted.
+(`check_updates = false` turns it off).
 
 **How do I uninstall it completely?** [SECURITY.md](SECURITY.md#how-to-uninstall-completely)
 lists every file.

@@ -35,6 +35,39 @@ impl Default for StreamConfig {
 /// How long a client gets to present the token before the socket is closed.
 const AUTH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(3);
 
+/// Whether the client starts with the session token: 64 bytes of hex.
+pub(crate) async fn presents_token(socket: &mut TcpStream, expected: &str) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
+    matches!(read, Ok(Ok(_)))
+        && std::str::from_utf8(&buf)
+            .map(|t| crate::runtime::token_matches(expected, t))
+            .unwrap_or(false)
+}
+
+/// Best-effort: a kernel that refuses the hint is not a reason to fail the
+/// connection, it just means latency behaves as it did before.
+pub(crate) fn set_send_buffer(socket: &TcpStream, bytes: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &bytes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        warn!(
+            "Could not set SO_SNDBUF: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 pub struct StreamServer {
     config: StreamConfig,
     running: Arc<AtomicBool>,
@@ -121,14 +154,7 @@ impl StreamServer {
         // tablet we launched. The first 64 bytes are the session token in
         // hex; anything else, or silence, and the connection is dropped.
         if let Some(expected) = token.as_deref() {
-            use tokio::io::AsyncReadExt;
-            let mut buf = [0u8; 64];
-            let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
-            let ok = matches!(read, Ok(Ok(_)))
-                && std::str::from_utf8(&buf)
-                    .map(|t| crate::runtime::token_matches(expected, t))
-                    .unwrap_or(false);
-            if !ok {
+            if !presents_token(&mut socket, expected).await {
                 warn!("Video client did not present a valid session token — dropped. \
                        An app older than 1.1.0 cannot authenticate: update it.");
                 return Ok(());
@@ -148,7 +174,7 @@ impl StreamServer {
         // logic below never sees them, and the delay lands on screen instead.
         // A small buffer makes a slow link show up immediately as a blocked
         // write, which is exactly what the backlog handling needs to react to.
-        Self::set_send_buffer(&socket, SEND_BUFFER_BYTES);
+        set_send_buffer(&socket, SEND_BUFFER_BYTES);
 
         let mut last_sent_config: Option<Bytes> = None;
 
@@ -245,28 +271,6 @@ impl StreamServer {
         }
 
         Ok(())
-    }
-
-    /// Best-effort: a kernel that refuses the hint is not a reason to fail the
-    /// connection, it just means latency behaves as it did before.
-    fn set_send_buffer(socket: &TcpStream, bytes: libc::c_int) {
-        use std::os::fd::AsRawFd;
-        let fd = socket.as_raw_fd();
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &bytes as *const libc::c_int as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            warn!(
-                "Could not set SO_SNDBUF: {}",
-                std::io::Error::last_os_error()
-            );
-        }
     }
 
     async fn write_packet(socket: &mut TcpStream, packet_type: u8, payload: &[u8]) -> Result<()> {

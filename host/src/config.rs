@@ -167,17 +167,17 @@ pub struct FileConfig {
     /// only for now; elsewhere it does nothing.
     pub follow_rotation: bool,
     /// Play this computer's sound on the tablet: an extra sound output,
-    /// "Tablet (UScreen)", that exists while a tablet is attached. Sent with
-    /// PipeWire's Roc module to the Roc Droid app on the tablet, over Wi-Fi
-    /// even when the picture goes over the cable. Not encrypted and not
-    /// covered by the session token: anyone on that network can listen in.
-    /// Goes only to the tablet's wlan0 address; without one there is no
-    /// sound. Also switchable from the tray.
+    /// "Tablet (UScreen)", that exists while a tablet is attached. Goes
+    /// through adb to the UScreen app, like the picture. With several tablets
+    /// the first one gets it. Also switchable from the tray.
     pub audio: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,
     pub video_port: u16,
     pub input_port: u16,
+    /// Loopback port for the sound. Not one of the slots' ports, which count
+    /// up by two per tablet from the two above.
+    pub audio_port: u16,
     /// Launch the UScreen app on the tablet automatically when it's plugged in
     pub auto_launch_app: bool,
 }
@@ -208,6 +208,7 @@ impl Default for FileConfig {
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,
+            audio_port: 8898,
             auto_launch_app: true,
         }
     }

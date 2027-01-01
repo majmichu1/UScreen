@@ -1,52 +1,76 @@
 //! The computer's sound on the tablet (`audio`, off by default).
 //!
-//! PipeWire's Roc sink sends the sound over the network, and the Roc Droid
-//! app on the tablet, set to receive, plays it. The sink shows up next to the
-//! other outputs as "Tablet (UScreen)"; nothing is rerouted, the user picks
-//! it like any other output.
+//! While a tablet is attached there is an extra sound output, "Tablet
+//! (UScreen)". Nothing is rerouted, the user picks it like any other output.
+//! What is played into it goes to the app on the tablet the way the picture
+//! does: a loopback port, `adb reverse`, and the session token first.
 //!
-//! The sink lives in a PipeWire client process of our own instead of in the
-//! session's PipeWire. That way it can come and go with the tablet without
-//! touching the user's PipeWire configuration, and it is gone the moment that
-//! process is: with no tablet there is no dead output left to send sound into.
+//! The output is PipeWire's pipe-tunnel module, which writes raw samples into
+//! a FIFO in the private runtime directory. It lives in a PipeWire client
+//! process of our own instead of in the session's PipeWire. That way it can
+//! come and go with the tablet without touching the user's PipeWire
+//! configuration, and it is gone the moment that process is: with no tablet
+//! there is no dead output left to send sound into.
 //!
 //! When the session's PipeWire goes away the module unloads itself, but the
 //! process around it runs on, without an output. So the daemon keeps a
 //! connection to PipeWire of its own: when that closes, the process is
 //! replaced as soon as PipeWire answers again.
 //!
-//! Roc is UDP and `adb reverse` forwards TCP only, so the sound needs the
-//! tablet's network address even while the picture goes over the cable. The
-//! tablet is asked for it over adb each time it attaches, so a new address
-//! from DHCP is picked up without touching the config.
-//!
-//! This is the one thing UScreen sends outside loopback: unencrypted, and
-//! without the session token. So the address is only ever the tablet's own on
-//! wlan0, never mobile data, a VPN or a configured one; without it there is
-//! no sound.
+//! On the wire it is bare 48 kHz stereo, 16 bit little endian, about
+//! 1.5 Mbit/s. There is no framing, so only whole sample frames are ever
+//! sent or skipped.
 
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-/// The ports Roc Droid listens on as a receiver.
-const SOURCE_PORT: u16 = 10001;
-const REPAIR_PORT: u16 = 10002;
-const CONTROL_PORT: u16 = 10003;
+/// The port the app connects to on the tablet. Fixed, like 8890 and 8891;
+/// `adb reverse` maps it to `audio_port` here.
+pub const DEVICE_PORT: u16 = 8898;
 
-/// A sink that dies sooner than this never worked (no Roc module); one that
+/// Two channels of 16 bits.
+const FRAME_BYTES: usize = 4;
+/// Pieces of sound kept for a client that is behind, about 5 ms each. What
+/// does not fit is skipped: late sound is worse than missing sound.
+const QUEUED_CHUNKS: usize = 32;
+/// Small for the same reason: a slow link has to show up here as a blocked
+/// write, not as sound waiting in the kernel.
+const SEND_BUFFER_BYTES: libc::c_int = 16 * 1024;
+
+/// An output that dies sooner than this never worked (no module); one that
 /// ran longer is started again.
 const STARTED_AFTER: Duration = Duration::from_secs(3);
 const RETRY_AFTER: Duration = Duration::from_secs(3);
-/// How often a tablet without a Wi-Fi address is asked again.
-const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
+/// How often the port forward is looked at. It disappears with the adb server.
+const CHECK_FORWARD_EVERY: Duration = Duration::from_secs(10);
 
-fn pipewire_conf(host: &str) -> String {
+pub struct AudioConfig {
+    pub port: u16,
+    /// This run's session token; `None` disables the check.
+    pub token: Option<String>,
+}
+
+/// Whether `port` is also the video or input port of one of the tablet slots.
+pub fn port_is_taken(port: u16, video_port: u16, input_port: u16, slots: u32) -> bool {
+    (0..slots).any(|slot| {
+        let offset = slot * 2;
+        u32::from(port) == u32::from(video_port) + offset
+            || u32::from(port) == u32::from(input_port) + offset
+    })
+}
+
+fn pipewire_conf(fifo: &Path) -> String {
     format!(
         r#"# Written by the UScreen daemon on every start; edits are lost.
 context.spa-libs = {{
@@ -58,22 +82,24 @@ context.modules = [
     {{ name = libpipewire-module-protocol-native }}
     {{ name = libpipewire-module-client-node }}
     {{ name = libpipewire-module-adapter }}
-    {{ name = libpipewire-module-roc-sink
+    {{ name = libpipewire-module-pipe-tunnel
         args = {{
-            remote.ip = "{host}"
-            remote.source.port = {SOURCE_PORT}
-            remote.repair.port = {REPAIR_PORT}
-            remote.control.port = {CONTROL_PORT}
-            fec.code = rs8m
-            sink.name = "Tablet (UScreen)"
-            sink.props = {{
+            tunnel.mode = sink
+            pipe.filename = "{}"
+            audio.format = S16LE
+            audio.rate = 48000
+            audio.channels = 2
+            audio.position = [ FL FR ]
+            node.latency = 480/48000
+            stream.props = {{
                 node.name = "uscreen-tablet"
                 node.description = "Tablet (UScreen)"
             }}
         }}
     }}
 ]
-"#
+"#,
+        fifo.display()
     )
 }
 
@@ -100,24 +126,21 @@ fn die_with_daemon(command: &mut std::process::Command) {
     }
 }
 
-fn start(conf: &Path, host: &str) -> Option<Child> {
-    if let Err(e) = std::fs::write(conf, pipewire_conf(host)) {
-        warn!("Sound on the tablet: cannot write {}: {}", conf.display(), e);
-        return None;
+/// A new, empty FIFO that only this user can open. New each time, so that
+/// half a sample left by the process before cannot shift all that follows.
+fn make_fifo(path: &Path) -> Result<pipe::Receiver> {
+    let _ = std::fs::remove_file(path);
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` is a valid C string for the duration of the call.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("cannot create {}", path.display()));
     }
-    let mut command = Command::new("pipewire");
-    command.arg("-c").arg(conf).kill_on_drop(true);
-    die_with_daemon(command.as_std_mut());
-    match command.spawn() {
-        Ok(child) => {
-            info!("Sound on the tablet: output \"Tablet (UScreen)\" sends to {}, unencrypted", host);
-            Some(child)
-        }
-        Err(e) => {
-            warn!("Sound on the tablet: cannot run pipewire: {}", e);
-            None
-        }
-    }
+    // Opened for writing too, so there is no end of file between writers.
+    pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(path)
+        .with_context(|| format!("cannot open {}", path.display()))
 }
 
 struct Sink {
@@ -125,6 +148,20 @@ struct Sink {
     /// Never written to; it is there to notice PipeWire going away.
     pipewire: UnixStream,
     started: Instant,
+}
+
+fn start(pipewire: UnixStream) -> Result<(Sink, pipe::Receiver)> {
+    let dir = crate::runtime::runtime_dir();
+    let fifo = dir.join("audio.fifo");
+    let samples = make_fifo(&fifo)?;
+    let conf = dir.join("audio.conf");
+    std::fs::write(&conf, pipewire_conf(&fifo))
+        .with_context(|| format!("cannot write {}", conf.display()))?;
+    let mut command = Command::new("pipewire");
+    command.arg("-c").arg(&conf).kill_on_drop(true);
+    die_with_daemon(command.as_std_mut());
+    let child = command.spawn().context("cannot run pipewire")?;
+    Ok((Sink { child, pipewire, started: Instant::now() }, samples))
 }
 
 enum Ended {
@@ -157,112 +194,226 @@ fn pipewire_socket() -> PathBuf {
     PathBuf::from(dir).join(var("PIPEWIRE_REMOTE").unwrap_or_else(|| "pipewire-0".into()))
 }
 
-/// Keep the output there exactly while the setting is on and a tablet is
-/// attached. `on_rx` is the setting, switchable from the tray while running;
-/// `serial_rx` names the attached tablet. `no_wifi_tx` tells the tray that
-/// there is no sound because the tablet has no Wi-Fi address.
-pub async fn run(
-    mut on_rx: watch::Receiver<bool>,
-    mut serial_rx: watch::Receiver<Option<String>>,
-    no_wifi_tx: watch::Sender<bool>,
-) {
-    let conf = crate::runtime::runtime_dir().join("audio.conf");
-    let mut sink: Option<Sink> = None;
-    // Where the sound goes, looked up again whenever the tablet changes.
-    let mut host: Option<String> = None;
-    let mut host_stale = true;
-    // Set when a start failed outright. Cleared by the next change of the
-    // setting or of the tablet, so a broken setup is tried once per change
-    // instead of every few seconds forever.
-    let mut failed = false;
+/// Hand out what the output plays, in whole sample frames. Reads also while
+/// nobody listens: the sound of that time is over, not waiting.
+async fn pump(mut samples: impl AsyncRead + Unpin, sound: &broadcast::Sender<Bytes>) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    let mut have = 0;
+    loop {
+        let n = samples.read(&mut buf[have..]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        have += n;
+        let whole = have - have % FRAME_BYTES;
+        if whole > 0 {
+            // An error only means that no client is connected.
+            let _ = sound.send(Bytes::copy_from_slice(&buf[..whole]));
+            buf.copy_within(whole..have, 0);
+            have -= whole;
+        }
+    }
+}
+
+/// Keep the output there. Never returns; a setup that fails outright is tried
+/// once, and again only after the setting or the tablet changed.
+async fn keep_output(sound: &broadcast::Sender<Bytes>) {
     // PipeWire did not answer; said once, then tried until it does.
     let mut waiting = false;
     loop {
-        let on = *on_rx.borrow_and_update();
-        let serial = serial_rx.borrow_and_update().clone();
-        let Some(serial) = serial.filter(|_| on) else {
-            if let Some(mut old) = sink.take() {
-                let _ = old.child.kill().await;
-                info!("Sound on the tablet: output removed");
-            }
-            host_stale = true;
-            no_wifi_tx.send_if_modified(|no_wifi| std::mem::replace(no_wifi, false));
-            tokio::select! {
-                r = on_rx.changed() => if r.is_err() { break },
-                r = serial_rx.changed() => if r.is_err() { break },
-            }
-            failed = false;
-            continue;
-        };
-        if host_stale {
-            host_stale = false;
-            let new_host = crate::wlan_ip(&serial).await;
-            if new_host != host {
-                // The tablet came back with another address: send there.
-                if let Some(mut old) = sink.take() {
-                    let _ = old.child.kill().await;
+        let pipewire = match UnixStream::connect(pipewire_socket()).await {
+            Ok(pipewire) => pipewire,
+            Err(e) => {
+                if !waiting {
+                    warn!("Sound on the tablet: PipeWire does not answer ({}), waiting for it", e);
                 }
-                host = new_host;
-            }
-            let missing = host.is_none();
-            let changed = no_wifi_tx
-                .send_if_modified(|no_wifi| std::mem::replace(no_wifi, missing) != missing);
-            if changed && missing {
-                warn!(
-                    "Sound on the tablet: no sound, {} has no Wi-Fi (wlan0) address. Sound goes \
-                     over Wi-Fi even with the cable in; connect the tablet to the same network.",
-                    serial
-                );
-            }
-        }
-        if sink.is_none() && !failed {
-            if let Some(h) = &host {
-                match UnixStream::connect(pipewire_socket()).await {
-                    Ok(pipewire) => {
-                        waiting = false;
-                        sink = start(&conf, h)
-                            .map(|child| Sink { child, pipewire, started: Instant::now() });
-                        failed = sink.is_none();
-                    }
-                    Err(e) => {
-                        if !waiting {
-                            warn!("Sound on the tablet: PipeWire does not answer ({}), waiting for it", e);
-                        }
-                        waiting = true;
-                    }
-                }
-            }
-        }
-        tokio::select! {
-            r = on_rx.changed() => {
-                if r.is_err() { break; }
-                failed = false;
-            }
-            r = serial_rx.changed() => {
-                if r.is_err() { break; }
-                failed = false;
-                host_stale = true;
-            }
-            _ = tokio::time::sleep(ASK_AGAIN_AFTER), if host.is_none() => host_stale = true,
-            _ = tokio::time::sleep(RETRY_AFTER), if waiting && host.is_some() => {}
-            end = async { ended(sink.as_mut().unwrap()).await }, if sink.is_some() => {
-                let mut old = sink.take().unwrap();
-                match end {
-                    Ended::Exited(status) if old.started.elapsed() < STARTED_AFTER => {
-                        warn!("Sound on the tablet: pipewire stopped at once ({}). `uscreen doctor` checks what it needs.", status);
-                        failed = true;
-                        continue;
-                    }
-                    Ended::Exited(status) => {
-                        warn!("Sound on the tablet: pipewire stopped ({}), starting it again", status);
-                    }
-                    Ended::PipeWireGone => {
-                        warn!("Sound on the tablet: PipeWire went away, making the output again");
-                        let _ = old.child.kill().await;
-                    }
-                }
+                waiting = true;
                 tokio::time::sleep(RETRY_AFTER).await;
+                continue;
             }
+        };
+        waiting = false;
+        let (mut sink, samples) = match start(pipewire) {
+            Ok(started) => started,
+            Err(e) => {
+                warn!("Sound on the tablet: {:#}", e);
+                return std::future::pending().await;
+            }
+        };
+        info!("Sound on the tablet: output \"Tablet (UScreen)\" is there");
+        let end = tokio::select! {
+            end = ended(&mut sink) => end,
+            r = pump(samples, sound) => Ended::Exited(format!("its pipe closed: {:?}", r)),
+        };
+        match end {
+            Ended::Exited(status) if sink.started.elapsed() < STARTED_AFTER => {
+                warn!("Sound on the tablet: pipewire stopped at once ({}). `uscreen doctor` checks what it needs.", status);
+                return std::future::pending().await;
+            }
+            Ended::Exited(status) => {
+                warn!("Sound on the tablet: pipewire stopped ({}), starting it again", status);
+            }
+            Ended::PipeWireGone => {
+                warn!("Sound on the tablet: PipeWire went away, making the output again");
+            }
+        }
+        let _ = sink.child.kill().await;
+        tokio::time::sleep(RETRY_AFTER).await;
+    }
+}
+
+/// Accept the app. One client hears the sound: the last one that showed the
+/// token, so an app that reconnects never waits for its old connection.
+async fn serve(listener: TcpListener, token: Option<String>, sound: &broadcast::Sender<Bytes>) {
+    // Dropped with this future, which ends the clients too.
+    let mut clients = tokio::task::JoinSet::new();
+    let newest = Arc::new(watch::channel(0u64).0);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((socket, _)) => {
+                    clients.spawn(client(socket, token.clone(), sound.clone(), newest.clone()));
+                }
+                Err(e) => {
+                    warn!("Sound on the tablet: accept failed: {}", e);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(_) = clients.join_next() => {}
+        }
+    }
+}
+
+async fn client(
+    mut socket: TcpStream,
+    token: Option<String>,
+    sound: broadcast::Sender<Bytes>,
+    newest: Arc<watch::Sender<u64>>,
+) {
+    if let Some(expected) = token.as_deref() {
+        if !crate::stream::presents_token(&mut socket, expected).await {
+            warn!("Sound on the tablet: a client did not present a valid session token, dropped");
+            return;
+        }
+    }
+    let _ = socket.set_nodelay(true);
+    crate::stream::set_send_buffer(&socket, SEND_BUFFER_BYTES);
+
+    let mut me = 0;
+    newest.send_modify(|n| {
+        *n += 1;
+        me = *n;
+    });
+    let mut newer = newest.subscribe();
+    info!("Sound on the tablet: the app is listening");
+    tokio::select! {
+        _ = send(socket, sound.subscribe()) => info!("Sound on the tablet: the app stopped listening"),
+        _ = newer.wait_for(|n| *n != me) => {}
+    }
+}
+
+/// Send until the client is gone. It has nothing more to say, so anything
+/// that ends the read side ends the connection.
+async fn send(mut socket: TcpStream, mut sound: broadcast::Receiver<Bytes>) {
+    let (mut from, mut to) = socket.split();
+    let mut buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            chunk = sound.recv() => match chunk {
+                Ok(chunk) => if to.write_all(&chunk).await.is_err() { return },
+                // Behind: go on with what is current.
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            n = from.read(&mut buf) => if matches!(n, Ok(0) | Err(_)) { return },
+        }
+    }
+}
+
+/// Keep the tablet's port forwarded to ours, and tell the app through
+/// `ready_tx` once it can connect.
+async fn keep_forwarded(serial: &str, port: u16, ready_tx: &watch::Sender<bool>) {
+    if crate::is_fake_serial(serial) {
+        ready_tx.send_replace(true);
+        return;
+    }
+    // A forward left on another tablet, by a daemon that was killed, would
+    // have its app compete for the sound.
+    for other in crate::adb_devices().await.unwrap_or_default() {
+        if other != serial {
+            crate::release_reverse(&other, DEVICE_PORT, port).await;
+        }
+    }
+    let mut failed = false;
+    loop {
+        match crate::ensure_reverse(serial, DEVICE_PORT, port).await {
+            Ok(()) => {
+                failed = false;
+                ready_tx.send_if_modified(|ready| !std::mem::replace(ready, true));
+            }
+            Err(e) => {
+                if !failed {
+                    warn!("Sound on the tablet: port {} is not forwarded: {:#}", DEVICE_PORT, e);
+                }
+                failed = true;
+            }
+        }
+        tokio::time::sleep(CHECK_FORWARD_EVERY).await;
+    }
+}
+
+/// Everything that exists while the setting is on and `serial` is attached.
+/// Dropping the future takes all of it away.
+async fn session(cfg: &AudioConfig, serial: &str, ready_tx: &watch::Sender<bool>) {
+    // Loopback only, for the reason given in `stream.rs`.
+    let listener = match TcpListener::bind(("127.0.0.1", cfg.port)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            warn!("Sound on the tablet: cannot listen on port {}: {}. Set another `audio_port`.", cfg.port, e);
+            return std::future::pending().await;
+        }
+    };
+    let (sound, _) = broadcast::channel(QUEUED_CHUNKS);
+    tokio::join!(
+        keep_output(&sound),
+        serve(listener, cfg.token.clone(), &sound),
+        keep_forwarded(serial, cfg.port, ready_tx),
+    );
+}
+
+/// Keep the output there exactly while the setting is on and a tablet is
+/// attached. `on_rx` is the setting, switchable from the tray while running;
+/// `serial_rx` names the attached tablet. `ready_tx` is what the input server
+/// tells the app: whether there is sound to connect to.
+pub async fn run(
+    cfg: AudioConfig,
+    mut on_rx: watch::Receiver<bool>,
+    mut serial_rx: watch::Receiver<Option<String>>,
+    ready_tx: watch::Sender<bool>,
+) {
+    loop {
+        let on = *on_rx.borrow_and_update();
+        let wanted = serial_rx.borrow_and_update().clone().filter(|_| on);
+        let active = async {
+            match &wanted {
+                Some(serial) => session(&cfg, serial, &ready_tx).await,
+                None => std::future::pending().await,
+            }
+        };
+        let alive = tokio::select! {
+            _ = active => true,
+            r = on_rx.changed() => r.is_ok(),
+            r = serial_rx.changed() => r.is_ok(),
+        };
+        if let Some(serial) = &wanted {
+            ready_tx.send_replace(false);
+            info!("Sound on the tablet: output removed");
+            if !crate::is_fake_serial(serial) {
+                crate::release_reverse(serial, DEVICE_PORT, cfg.port).await;
+            }
+        }
+        if !alive {
+            return;
         }
     }
 }
@@ -270,6 +421,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     /// The process outlives its module, so its exit alone says nothing.
     #[tokio::test]
@@ -295,5 +448,76 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// There is no framing: one odd byte would turn all that follows into noise.
+    #[tokio::test]
+    async fn only_whole_sample_frames_are_handed_out() {
+        let (mut write, read) = tokio::io::duplex(64);
+        let (sound, mut rx) = broadcast::channel(8);
+        let pumping = tokio::spawn(async move { pump(read, &sound).await });
+        write.write_all(&[1, 2, 3, 4, 5, 6]).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()[..], [1, 2, 3, 4]);
+        write.write_all(&[7, 8, 9]).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()[..], [5, 6, 7, 8]);
+        drop(write);
+        pumping.await.unwrap().unwrap();
+    }
+
+    async fn serving() -> (std::net::SocketAddr, broadcast::Sender<Bytes>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sound, _) = broadcast::channel(QUEUED_CHUNKS);
+        let tx = sound.clone();
+        tokio::spawn(async move { serve(listener, Some(TOKEN.into()), &tx).await });
+        (addr, sound)
+    }
+
+    async fn listeners(sound: &broadcast::Sender<Bytes>, n: usize) {
+        while sound.receiver_count() != n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sound_only_goes_to_a_client_with_the_token() {
+        let (addr, sound) = serving().await;
+        let mut wrong = TcpStream::connect(addr).await.unwrap();
+        wrong.write_all(&[b'0'; 64]).await.unwrap();
+        let mut buf = [0u8; 4];
+        assert!(!matches!(wrong.read(&mut buf).await, Ok(n) if n > 0));
+        assert_eq!(sound.receiver_count(), 0);
+
+        let mut right = TcpStream::connect(addr).await.unwrap();
+        right.write_all(TOKEN.as_bytes()).await.unwrap();
+        listeners(&sound, 1).await;
+        sound.send(Bytes::from_static(&[1, 2, 3, 4])).unwrap();
+        right.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_new_client_replaces_the_old_one() {
+        let (addr, sound) = serving().await;
+        let mut old = TcpStream::connect(addr).await.unwrap();
+        old.write_all(TOKEN.as_bytes()).await.unwrap();
+        listeners(&sound, 1).await;
+        let mut new = TcpStream::connect(addr).await.unwrap();
+        new.write_all(TOKEN.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 4];
+        assert!(!matches!(old.read(&mut buf).await, Ok(n) if n > 0));
+        listeners(&sound, 1).await;
+        sound.send(Bytes::from_static(&[1, 2, 3, 4])).unwrap();
+        new.read_exact(&mut buf).await.unwrap();
+    }
+
+    #[test]
+    fn the_sound_port_must_not_be_a_port_of_a_tablet_slot() {
+        // The default is the first port after four slots.
+        assert!(!port_is_taken(8898, 8890, 8891, 4));
+        assert!(port_is_taken(8896, 8890, 8891, 4));
+        assert!(port_is_taken(8897, 8890, 8891, 4));
+        assert!(!port_is_taken(8896, 8890, 8891, 1));
+        assert!(!port_is_taken(8898, 65535, 65534, 4));
     }
 }

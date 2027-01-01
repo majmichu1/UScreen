@@ -23,7 +23,7 @@ mod update;
 mod vdisplay;
 mod x11;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tokio::signal;
@@ -293,6 +293,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     let stream_config = stream::StreamConfig { video_port, token: token.clone() };
 
+    // Whether there is sound for the tablet to connect to; see audio.rs.
+    let (audio_ready_tx, audio_ready_rx) = watch::channel(false);
+
     let input_config = input::InputConfig {
         port: input_port,
         instance: 0,
@@ -301,6 +304,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         virtual_width: width,
         virtual_height: height,
         pointer_handoff: file_cfg.pointer_handoff,
+        audio: Some(audio_ready_rx),
     };
 
     // Which of the two jobs the tablet is doing. Switchable at runtime from
@@ -490,10 +494,16 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // The computer's sound on the tablet. A channel like the mode: the tray
     // switches it while the daemon runs, and that choice is written back.
     let (audio_tx, _) = watch::channel(file_cfg.audio);
-    let (no_wifi_tx, no_wifi_rx) = watch::channel(false);
-    let audio_handle = {
+    let audio_handle = if audio::port_is_taken(file_cfg.audio_port, video_port, input_port, slot_count) {
+        warn!(
+            "Sound on the tablet: none, `audio_port` {} is also a video or input port",
+            file_cfg.audio_port
+        );
+        None
+    } else {
+        let cfg = audio::AudioConfig { port: file_cfg.audio_port, token: token.clone() };
         let (on_rx, serial_rx) = (audio_tx.subscribe(), serial_rx.clone());
-        Some(tokio::spawn(async move { audio::run(on_rx, serial_rx, no_wifi_tx).await }))
+        Some(tokio::spawn(async move { audio::run(cfg, on_rx, serial_rx, audio_ready_tx).await }))
     };
     let mut audio_rx_save = audio_tx.subscribe();
     let audio_save_handle = tokio::spawn(async move {
@@ -535,7 +545,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let tray_shutdown_tx = shutdown_tx.clone();
     let tray_audio_tx = audio_tx.clone();
     let tray_handle = tokio::spawn(async move {
-        tray::run(tray_mode_tx, tray_audio_tx, no_wifi_rx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
+        tray::run(tray_mode_tx, tray_audio_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
     });
 
     // Plug-and-play: watch for the tablet over ADB, set up port forwarding
@@ -862,6 +872,8 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
             virtual_width: cfg.width,
             virtual_height: cfg.height,
             pointer_handoff: config::FileConfig::load().pointer_handoff,
+            // There is one sound output, and it belongs to the first tablet.
+            audio: None,
         },
         Some(settings_tx),
         t.mode_tx.clone(),
@@ -1382,35 +1394,21 @@ async fn tablet_ip(serial: &str) -> Option<String> {
         let Ok(out) = tokio::process::Command::new("adb").args(&args).output().await else {
             continue;
         };
-        if let Some(ip) = ipv4_in(&String::from_utf8_lossy(&out.stdout)) {
-            return Some(ip);
-        }
-    }
-    None
-}
-
-/// The tablet's address on wlan0 and nothing else. For the sound, which goes
-/// there unencrypted: `tablet_ip` may answer with mobile data or a VPN.
-async fn wlan_ip(serial: &str) -> Option<String> {
-    let (_, text) = app_query(serial, &["ip", "-f", "inet", "addr", "show", "wlan0"]).await?;
-    ipv4_in(&text)
-}
-
-/// The first address in the output of `ip addr` or `ip route get`.
-fn ipv4_in(text: &str) -> Option<String> {
-    // "inet 192.168.1.42/24 …" or "… src 192.168.1.42 …"
-    let mut words = text.split_whitespace().peekable();
-    while let Some(w) = words.next() {
-        if w != "inet" && w != "src" {
-            continue;
-        }
-        let Some(value) = words.peek() else { continue };
-        let ip = value.split('/').next().unwrap_or(value);
-        if ip.starts_with("127.") || !ip.contains('.') {
-            continue;
-        }
-        if ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok()) {
-            return Some(ip.to_string());
+        let text = String::from_utf8_lossy(&out.stdout);
+        // "inet 192.168.1.42/24 …" or "… src 192.168.1.42 …"
+        let mut words = text.split_whitespace().peekable();
+        while let Some(w) = words.next() {
+            if w != "inet" && w != "src" {
+                continue;
+            }
+            let Some(value) = words.peek() else { continue };
+            let ip = value.split('/').next().unwrap_or(value);
+            if ip.starts_with("127.") || !ip.contains('.') {
+                continue;
+            }
+            if ip.split('.').count() == 4 && ip.split('.').all(|o| o.parse::<u8>().is_ok()) {
+                return Some(ip.to_string());
+            }
         }
     }
     None
@@ -1823,16 +1821,52 @@ async fn adb_device_serial() -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn adb_reverse_command(serial: &str, device_port: u16, host_port: u16) -> tokio::process::Command {
+    let remote = format!("tcp:{device_port}");
+    let local = format!("tcp:{host_port}");
+    let mut command = tokio::process::Command::new("adb");
+    command.args(["-s", serial, "reverse", &remote, &local]);
+    command
+}
+
 fn adb_reverse_commands(serial: &str, video_port: u16, input_port: u16) -> [tokio::process::Command; 2] {
     // Android always connects to these device-side ports; only the host
     // listeners change between tablet sessions (or with configured ports).
-    [(8890, video_port), (8891, input_port)].map(|(device_port, host_port)| {
-        let remote = format!("tcp:{device_port}");
-        let local = format!("tcp:{host_port}");
-        let mut command = tokio::process::Command::new("adb");
-        command.args(["-s", serial, "reverse", &remote, &local]);
-        command
-    })
+    [(8890, video_port), (8891, input_port)]
+        .map(|(device_port, host_port)| adb_reverse_command(serial, device_port, host_port))
+}
+
+/// Forward one more port of the tablet, unless it already is.
+async fn ensure_reverse(serial: &str, device_port: u16, host_port: u16) -> Result<()> {
+    let list = adb_reverse_list(serial).await.context("adb did not answer")?;
+    if reverse_maps(&list, device_port, host_port) {
+        return Ok(());
+    }
+    let mut command = adb_reverse_command(serial, device_port, host_port);
+    command.kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
+        .await
+        .context("adb reverse timed out")??;
+    if !out.status.success() {
+        anyhow::bail!("adb reverse failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Take a port forward away, but only while it still points at `host_port`.
+/// False when adb could not do it.
+async fn release_reverse(serial: &str, device_port: u16, host_port: u16) -> bool {
+    let Some(list) = adb_reverse_list(serial).await else { return false };
+    if !reverse_maps(&list, device_port, host_port) {
+        return true;
+    }
+    let mut command = tokio::process::Command::new("adb");
+    command.args(["-s", serial, "reverse", "--remove", &format!("tcp:{device_port}")])
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await,
+        Ok(Ok(out)) if out.status.success()
+    )
 }
 
 /// Whether `adb reverse --list` shows the tablet's fixed ports 8890 and 8891
@@ -2031,17 +2065,6 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wifi_address_is_read_from_ip_addr() {
-        let up = "30: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP\n    \
-                  inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0\n       \
-                  valid_lft forever preferred_lft forever\n";
-        assert_eq!(ipv4_in(up).as_deref(), Some("192.168.1.42"));
-        // Wi-Fi off: the interface is there, without an address.
-        assert_eq!(ipv4_in("30: wlan0: <BROADCAST,MULTICAST> mtu 1500 state DOWN\n"), None);
-        assert_eq!(ipv4_in(""), None);
-    }
 
     #[test]
     fn reconnect_respects_manual_resolution_and_restores_tablet_settings() {

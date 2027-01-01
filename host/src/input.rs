@@ -249,6 +249,9 @@ pub struct InputResponse {
     /// Tells the tablet not to expect a video stream: it is acting as a
     /// graphics tablet for the host's own screen, not as a display.
     pub pen_only: bool,
+    /// Whether there is sound to connect to, on the tablet's port 8898. The
+    /// app does not try while this is false or, from an older daemon, absent.
+    pub audio: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -275,6 +278,9 @@ pub struct InputConfig {
     /// Whether to create the "UScreen Pointer" device at all; see
     /// `FileConfig::pointer_handoff`.
     pub pointer_handoff: bool,
+    /// Whether the sound can be connected to; `None` for a tablet that gets
+    /// none.
+    pub audio: Option<watch::Receiver<bool>>,
 }
 
 impl Default for InputConfig {
@@ -287,6 +293,7 @@ impl Default for InputConfig {
             virtual_width: 2960,
             virtual_height: 1848,
             pointer_handoff: true,
+            audio: None,
         }
     }
 }
@@ -1556,6 +1563,8 @@ async fn handle_connection(
 
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut mode_rx = mode_tx.subscribe();
+    let mut audio_rx = config.audio.clone();
+    let audio_ready = |rx: &Option<watch::Receiver<bool>>| rx.as_ref().is_some_and(|r| *r.borrow());
     // The stream settings as they are now, and a way to hear when they change.
     let mut settings_rx = settings_tx.as_ref().map(|t| t.subscribe());
     let current_settings = |tx: &Option<watch::Sender<EncoderSettings>>| {
@@ -1600,6 +1609,7 @@ async fn handle_connection(
         height: config.virtual_height,
         codec: config.codec.clone(),
         pen_only: *mode_rx.borrow_and_update(),
+        audio: audio_rx.as_mut().is_some_and(|r| *r.borrow_and_update()),
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -1644,6 +1654,38 @@ async fn handle_connection(
                     height: config.virtual_height,
                     codec: config.codec.clone(),
                     pen_only,
+                    audio: audio_ready(&audio_rx),
+                    fps: now.map(|(f, _)| f),
+                    bitrate_kbps: now.map(|(_, b)| b),
+                };
+                last_sent = now;
+                if ws_sender
+                    .send(Message::Text(serde_json::to_string(&resp)?))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            // The sound came or went.
+            changed = async {
+                match audio_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if !changed {
+                    audio_rx = None;
+                }
+                let now = current_settings(&settings_tx);
+                let resp = InputResponse {
+                    status: "audio".to_string(),
+                    width: config.virtual_width,
+                    height: config.virtual_height,
+                    codec: config.codec.clone(),
+                    pen_only: *mode_rx.borrow(),
+                    audio: audio_ready(&audio_rx),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1682,6 +1724,7 @@ async fn handle_connection(
                     height: config.virtual_height,
                     codec: config.codec.clone(),
                     pen_only: *mode_rx.borrow(),
+                    audio: audio_ready(&audio_rx),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -2077,12 +2120,14 @@ mod tests {
             height: 1752,
             codec: "h264".into(),
             pen_only: false,
+            audio: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(v["fps"], 90);
         assert_eq!(v["bitrate_kbps"], 30000);
+        assert_eq!(v["audio"], true);
         // An older tablet app, or a session without settings, sees no new keys.
         let without = InputResponse { fps: None, bitrate_kbps: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();

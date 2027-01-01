@@ -33,6 +33,8 @@ class TouchCapture {
         private set
     var onModeKnown: ((penOnly: Boolean) -> Unit)? = null
     var onCodecKnown: ((codec: String) -> Unit)? = null
+    /** Whether the host has sound for us, on connect and whenever that changes. */
+    var onAudioKnown: ((available: Boolean) -> Unit)? = null
     /** The computer's fps and bitrate, on connect and whenever they change there. */
     var onSettingsKnown: ((fps: Int, bitrateKbps: Int) -> Unit)? = null
 
@@ -129,6 +131,7 @@ class TouchCapture {
                 if (o.has("fps") && o.has("bitrate_kbps")) {
                     onSettingsKnown?.invoke(o.getInt("fps"), o.getInt("bitrate_kbps"))
                 }
+                onAudioKnown?.invoke(o.optBoolean("audio", false))
                 if (o.has("pen_only")) {
                     val pen = o.getBoolean("pen_only")
                     if (pen != isPenOnly) {
