@@ -166,10 +166,18 @@ pub struct FileConfig {
     /// own auto-rotate setting (locked rotation stays put). GNOME on Wayland
     /// only for now; elsewhere it does nothing.
     pub follow_rotation: bool,
+    /// Play this computer's sound on the tablet: an extra sound output,
+    /// "Tablet (UScreen)", that exists while a tablet is attached. Goes
+    /// through adb to the UScreen app, like the picture. With several tablets
+    /// the first one gets it. Also switchable from the tray.
+    pub audio: bool,
     /// Match the virtual display to whatever resolution the tablet reports
     pub auto_resolution: bool,
     pub video_port: u16,
     pub input_port: u16,
+    /// Loopback port for the sound. Not one of the slots' ports, which count
+    /// up by two per tablet from the two above.
+    pub audio_port: u16,
     /// Launch the UScreen app on the tablet automatically when it's plugged in
     pub auto_launch_app: bool,
 }
@@ -196,9 +204,11 @@ impl Default for FileConfig {
             tablets: std::collections::HashMap::new(),
             pointer_handoff: true,
             follow_rotation: false,
+            audio: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,
+            audio_port: 8898,
             auto_launch_app: true,
         }
     }

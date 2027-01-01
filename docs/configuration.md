@@ -22,10 +22,12 @@ icon or CLI flags (flags win over the file). Restart the daemon, or press
 | `pen_only` | `false` | | Graphics-tablet mode: nothing is streamed, the pen and touch drive your own screen. Also switchable from the tablet. |
 | `pointer_handoff` | `true` | | Leave an ordinary cursor where the pen was lifted. `false` creates no such device; the mouse stays where it was. |
 | `follow_rotation` | `false` | | Turn the tablet's screen as the tablet turns, so the desktop stands up in portrait. Follows the tablet's auto-rotate setting; a locked rotation stays put. Works over USB and Wi-Fi. GNOME on Wayland only for now. |
+| `audio` | `false` | | Play this computer's sound on the tablet. While a tablet is attached there is an extra sound output, "Tablet (UScreen)"; choose it like any other. Needs PipeWire. With several tablets the first one gets it. Also in the tray menu, where it switches without a restart. |
 | `max_tablets` | `1` | 1–4 | How many tablets at once, each its own screen. Needs that many EVDI devices (the installer sets them). |
 | `vaapi_device` | `""` | a render node | e.g. `/dev/dri/renderD129`. Empty picks the first node that really encodes a frame. |
 | `wifi_address` | `""` | `ip:port` | Set by `uscreen wifi`; the daemon reconnects to it when the cable is out. Empty disables it. |
 | `adb_transport` | `"auto"` | `auto`, `usb`, `wifi` | Which adb connection to drive the tablet over. `auto` prefers USB and uses Wi-Fi when the cable is out; `usb` ignores Wi-Fi entirely (no reconnects either); `wifi` ignores USB. A tablet reachable both ways is one tablet in every mode. |
+| `audio_port` | `8898` | | Loopback port for the sound. Must not be one of the two ports each tablet slot uses, which count up from the ones above. |
 | `auto_launch_app` | `true` | | Start the app on the tablet when it is plugged in. |
 | `require_token` | `true` | | The tablet must present this run's session token before it gets video or can inject input. Turn off only for an app older than 1.1.0. |
 | `check_updates` | `true` | | One HTTPS request a day to api.github.com to tell you a newer release exists. Nothing is downloaded or installed. |

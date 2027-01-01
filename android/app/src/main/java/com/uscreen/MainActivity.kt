@@ -44,6 +44,11 @@ class MainActivity : ComponentActivity() {
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
+    private val audioReceiver = AudioReceiver()
+    /// What the host last said. Kept, because the control channel also connects
+    /// in the background and then says nothing new when we come to the front.
+    private var audioAvailable = false
+    private var inFront = false
     private var activeSurfaceView: SurfaceView? = null
     private var pendingAreaReport: Runnable? = null
     private lateinit var prefs: Prefs
@@ -55,6 +60,9 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         requestHighestRefreshRate()
+
+        // The volume keys are for the computer's sound, also while it is silent.
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
 
         prefs = Prefs(this)
         applyOrientation()
@@ -104,6 +112,12 @@ class MainActivity : ComponentActivity() {
                     vr.mimeType = mime
                     if (wasRunning) vr.start()
                 }
+            }
+        }
+        touchCapture?.onAudioKnown = { available ->
+            runOnUiThread {
+                audioAvailable = available
+                updateAudio()
             }
         }
         touchCapture?.onModeKnown = { penOnly ->
@@ -321,6 +335,7 @@ class MainActivity : ComponentActivity() {
         val changed = touchCapture?.token != token
         touchCapture?.token = token
         videoReceiver?.token = token
+        audioReceiver.token = token
         // Only rebuild live connections. If we are in the background, onStart
         // will connect with the new token anyway; reconnecting here as well
         // would leave a second socket behind.
@@ -422,8 +437,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateAudio() {
+        if (audioAvailable && inFront) audioReceiver.start() else audioReceiver.stop()
+    }
+
     override fun onStart() {
         super.onStart()
+        inFront = true
+        updateAudio()
         // One check per process, when the app comes to the front. It is a
         // single small request and the answer changes about once a month.
         if (!updateChecked) {
@@ -443,6 +464,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         videoReceiver?.stop()
+        inFront = false
+        updateAudio()
         touchCapture?.disconnect()
     }
 

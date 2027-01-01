@@ -48,9 +48,13 @@ struct FileConfig {
     pointer_handoff: bool,
     /// Mirrors the daemon's field; see the rule above about unknown fields.
     follow_rotation: bool,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
+    audio: bool,
     auto_resolution: bool,
     video_port: u16,
     input_port: u16,
+    /// Mirrors the daemon's field; see the rule above about unknown fields.
+    audio_port: u16,
     auto_launch_app: bool,
 }
 
@@ -76,9 +80,11 @@ impl Default for FileConfig {
             tablets: toml::value::Table::new(),
             pointer_handoff: true,
             follow_rotation: false,
+            audio: false,
             auto_resolution: true,
             video_port: 8890,
             input_port: 8891,
+            audio_port: 8898,
             auto_launch_app: true,
         }
     }
@@ -1058,6 +1064,15 @@ impl eframe::App for App {
                         .on_hover_text(
                             "Held in portrait, the desktop stands up. Follows the tablet's \
                              auto-rotate setting. GNOME on Wayland only for now.",
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.audio,
+                            "Play this computer's sound on the tablet",
+                        )
+                        .on_hover_text(
+                            "Adds a sound output, \"Tablet (UScreen)\", while a tablet is attached; \
+                             choose it in your desktop's sound settings. Needs PipeWire here and a \
+                             UScreen app on the tablet that can play sound. Also in the tray menu.",
                         );
                         let mut auto = status.autostart;
                         if ui

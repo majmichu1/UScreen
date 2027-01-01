@@ -5,6 +5,8 @@ Full notes for each version are on the
 
 ## Unreleased
 
+- New `audio` setting (off by default): the computer's sound on the tablet. While a tablet is attached there is an extra sound output, "Tablet (UScreen)", and the UScreen app plays what goes into it. It travels like the picture: through adb, with the session token, on a port of its own (`audio_port`). Needs PipeWire on the computer and this version of the app. In the settings window, and in the tray menu where it switches without a restart.
+
 - `hevc_nvenc` with 10-bit on: the GPU now does the 8-to-10-bit conversion instead of the CPU, which lowers ffmpeg's CPU use and latency ([#106](https://github.com/majmichu1/UScreen/pull/106) by marufmoinuddin).
 
 - The settings window no longer freezes (and is no longer reported as not responding) while it is on a hidden workspace, or while it starts, stops or restarts the daemon, changes autostart or waits for the setup password ([#108](https://github.com/majmichu1/UScreen/pull/108) by Erdemina).

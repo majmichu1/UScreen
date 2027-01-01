@@ -3,11 +3,12 @@
 ## What UScreen does on your machine
 
 - The daemon listens on **loopback only** (127.0.0.1): video on port 8890,
-  input on 8891, plus two ports per additional tablet slot. Nothing is exposed
+  input on 8891, plus two ports per additional tablet slot, and sound on 8898
+  while `audio` is on (off by default). Nothing is exposed
   on the network. The tablet reaches these ports through `adb reverse`.
 - Every daemon run generates a **random 256-bit session token**. It is handed
   to the app over adb (on stdin, never on a command line) and a client that
-  does not present it first receives no video and cannot inject input. This
+  does not present it first receives no video or sound and cannot inject input. This
   protects against other local processes and other apps on the tablet.
 - The capture FIFO and the token live in `$XDG_RUNTIME_DIR/uscreen/`, a
   per-user directory with mode 0700; both files are 0600.

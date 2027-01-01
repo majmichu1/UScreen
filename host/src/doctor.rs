@@ -369,7 +369,9 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
     reverse_args.extend_from_slice(&["reverse", "--list"]);
     match output_of("adb", &reverse_args).await {
         Some(reverse) => {
-            for port in [cfg.video_port, cfg.input_port] {
+            // The tablet's own port for the sound is fixed; see audio.rs.
+            let sound = cfg.audio.then_some(crate::audio::DEVICE_PORT);
+            for port in [cfg.video_port, cfg.input_port].into_iter().chain(sound) {
                 let needle = format!("tcp:{}", port);
                 if reverse.contains(&needle) {
                     r.line(Level::Ok, &format!("adb reverse {}", port), "forwarded");
@@ -686,6 +688,40 @@ fn check_rotation(r: &mut Report, cfg: &FileConfig) {
     }
 }
 
+/// Where distributions put PipeWire's modules.
+const PIPEWIRE_MODULE_DIRS: &[&str] = &[
+    "/usr/lib/pipewire-0.3",
+    "/usr/lib64/pipewire-0.3",
+    "/usr/lib/x86_64-linux-gnu/pipewire-0.3",
+    "/usr/lib/aarch64-linux-gnu/pipewire-0.3",
+];
+
+/// Sound on the tablet needs PipeWire with its pipe-tunnel module.
+fn check_audio(r: &mut Report, cfg: &FileConfig) {
+    if !cfg.audio {
+        r.line(Level::Ok, "sound on the tablet", "off (audio = false)");
+        return;
+    }
+    if !command_exists("pipewire") {
+        r.line(Level::Fail, "sound on the tablet", "on, but `pipewire` is not installed");
+        return;
+    }
+    let module = PIPEWIRE_MODULE_DIRS
+        .iter()
+        .any(|d| std::path::Path::new(d).join("libpipewire-module-pipe-tunnel.so").exists());
+    if module {
+        r.line(Level::Ok, "sound on the tablet", "on; output \"Tablet (UScreen)\" while a tablet is attached");
+    } else {
+        r.line(Level::Warn, "sound on the tablet", "PipeWire's pipe-tunnel module was not found in the usual places");
+        r.hint("it comes with PipeWire itself: pipewire-libs (Fedora), libpipewire-0.3-modules (Debian, Ubuntu)");
+    }
+    let slots = cfg.max_tablets.capacity(4, cfg.video_port, cfg.input_port);
+    if crate::audio::port_is_taken(cfg.audio_port, cfg.video_port, cfg.input_port, slots) {
+        r.line(Level::Fail, "audio_port", &format!("{} is also a video or input port", cfg.audio_port));
+        r.hint("set another audio_port in ~/.config/uscreen/config.toml");
+    }
+}
+
 /// Whether plugging the cable in is actually enough on its own.
 async fn check_autostart(r: &mut Report) {
     match output_of("systemctl", &["--user", "is-enabled", "uscreen.service"]).await {
@@ -965,6 +1001,7 @@ pub async fn run() -> Result<()> {
     section("Desktop");
     check_osk(&mut r).await;
     check_rotation(&mut r, &cfg);
+    check_audio(&mut r, &cfg);
 
     section("Colour");
     check_colour(&mut r).await;

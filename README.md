@@ -162,6 +162,14 @@ settings from the computer.
   desktop as you turn the tablet, so the desktop stands up in portrait. It
   follows the tablet's own auto-rotate setting: locked rotation stays put.
   GNOME on Wayland only for now.
+- **Sound** — `audio = true` (or *Play this computer's sound on the tablet* in
+  the GUI, or *Sound on the tablet* in the tray menu; off by default) adds a
+  sound output, "Tablet (UScreen)", while a tablet is attached. Pick it in
+  your desktop's sound settings like any other output; the UScreen app plays
+  it while it is open. It goes through adb like the picture, needs PipeWire on
+  the computer, and about 1.5 Mbit/s. With several tablets the first one gets
+  it. Over Wi-Fi the delay grows, up to about a third of a second, as far as
+  the link needs it to play without gaps.
 - **Codec** — `h264_nvenc` by default because every device decodes it;
   `hevc_nvenc` is sharper at the same bitrate and was faster on the reference
   tablet. `ten_bit` (HEVC Main10) smooths gradient banding — the desktop is
