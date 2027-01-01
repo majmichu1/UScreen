@@ -478,6 +478,13 @@ struct EncoderCheck {
     result: mpsc::Receiver<Result<(), String>>,
 }
 
+/// What a background action wants shown once it is done.
+enum Done {
+    Message(String),
+    /// The system setup's outcome; an error belongs under its button.
+    Setup(Result<(), String>),
+}
+
 struct App {
     cfg: FileConfig,
     saved_cfg: FileConfig,
@@ -488,6 +495,10 @@ struct App {
     setup_error: String,
     encoder_check: Option<EncoderCheck>,
     encoder_error: Option<String>,
+    /// A daemon or system action still running. These take seconds (stopping
+    /// waits for the daemon to exit, setup waits for a password), and on the
+    /// GUI thread the desktop reported the window as not responding.
+    action: Option<mpsc::Receiver<Done>>,
     /// Newer release, if the check made when the window opened found one.
     update: Arc<Mutex<Option<String>>>,
 }
@@ -569,12 +580,50 @@ impl App {
             setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
+            action: None,
             update,
         }
     }
 
+    fn busy(&self) -> bool {
+        self.encoder_check.is_some() || self.action.is_some()
+    }
+
+    fn run_action(&mut self, message: &str, action: impl FnOnce() -> Done + Send + 'static) {
+        if self.action.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(action());
+        });
+        self.action = Some(rx);
+        self.message = message.into();
+    }
+
+    fn poll_action(&mut self) {
+        let Some(rx) = self.action.as_ref() else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Done::Message("Action stopped without a result".into()),
+        };
+        self.action = None;
+        match done {
+            Done::Message(m) => self.message = m,
+            Done::Setup(Ok(())) => {
+                self.setup_error.clear();
+                self.message = "System setup complete".into();
+            }
+            Done::Setup(Err(e)) => {
+                self.setup_error = e;
+                self.message.clear();
+            }
+        }
+    }
+
     fn apply(&mut self, restart: bool) {
-        if self.encoder_check.is_some() {
+        if self.busy() {
             return;
         }
         let file_contents = std::fs::read(config_path()).map_err(|e| e.kind());
@@ -630,10 +679,12 @@ impl App {
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
-                    match restart_daemon() {
-                        Ok(_) => self.message = "Settings saved — daemon restarted".into(),
-                        Err(e) => self.message = e,
-                    }
+                    self.run_action("Settings saved — restarting the daemon…", || {
+                        Done::Message(match restart_daemon() {
+                            Ok(_) => "Settings saved — daemon restarted".into(),
+                            Err(e) => e,
+                        })
+                    });
                 }
             }
             Err(e) => self.message = format!("Save failed: {}", e),
@@ -746,15 +797,14 @@ impl eframe::App for App {
                             } else {
                                 "The virtual display device needs to be enabled (one time)."
                             });
-                            if ui.button("Enable virtual display (asks for password)").clicked()
+                            if ui
+                                .add_enabled(!self.busy(),
+                                    egui::Button::new("Enable virtual display (asks for password)"))
+                                .clicked()
                             {
-                                match run_system_setup() {
-                                    Ok(_) => {
-                                        self.setup_error.clear();
-                                        self.message = "System setup complete".into();
-                                    }
-                                    Err(e) => self.setup_error = e,
-                                }
+                                self.run_action("Waiting for the system setup…", || {
+                                    Done::Setup(run_system_setup())
+                                });
                             }
                             if !self.setup_error.is_empty() {
                                 ui.colored_label(
@@ -817,26 +867,30 @@ impl eframe::App for App {
 
             // ----- Start / Stop -----
             ui.horizontal(|ui| {
-                if self.encoder_check.is_some() { ui.disable(); }
+                if self.busy() { ui.disable(); }
                 let big = egui::vec2(ui.available_width(), 34.0);
                 if status.daemon_running {
                     if ui
                         .add_sized(big, egui::Button::new(egui::RichText::new("Stop").size(16.0)))
                         .clicked()
                     {
-                        match stop_daemon() {
-                            Ok(_) => self.message = "Daemon stopped".into(),
-                            Err(e) => self.message = e,
-                        }
+                        self.run_action("Stopping the daemon…", || {
+                            Done::Message(match stop_daemon() {
+                                Ok(_) => "Daemon stopped".into(),
+                                Err(e) => e,
+                            })
+                        });
                     }
                 } else if ui
                     .add_sized(big, egui::Button::new(egui::RichText::new("Start").size(16.0)))
                     .clicked()
                 {
-                    match start_daemon() {
-                        Ok(_) => self.message = "Daemon starting…".into(),
-                        Err(e) => self.message = e,
-                    }
+                    self.run_action("Daemon starting…", || {
+                        Done::Message(match start_daemon() {
+                            Ok(_) => "Daemon starting…".into(),
+                            Err(e) => e,
+                        })
+                    });
                 }
             });
 
@@ -1155,20 +1209,19 @@ impl eframe::App for App {
                         );
                         let mut auto = status.autostart;
                         if ui
-                            .add_enabled(self.encoder_check.is_none(),
+                            .add_enabled(!self.busy(),
                                 egui::Checkbox::new(&mut auto, "Start UScreen with the desktop"))
                             .changed()
                         {
-                            match set_autostart(auto) {
-                                Ok(_) => {
-                                    self.message = if auto {
+                            self.run_action("Changing autostart…", move || {
+                                Done::Message(match set_autostart(auto) {
+                                    Ok(_) if auto => {
                                         "Autostart on — plugging the cable in is now enough".into()
-                                    } else {
-                                        "Autostart off".into()
                                     }
-                                }
-                                Err(e) => self.message = e,
-                            }
+                                    Ok(_) => "Autostart off".into(),
+                                    Err(e) => e,
+                                })
+                            });
                         }
                     });
                     ui.end_row();
@@ -1184,7 +1237,7 @@ impl eframe::App for App {
                     "Save"
                 };
                 if ui
-                    .add_enabled(dirty && self.encoder_check.is_none(), egui::Button::new(label))
+                    .add_enabled(dirty && !self.busy(), egui::Button::new(label))
                     .clicked()
                 {
                     self.apply(status.daemon_running);
@@ -1211,6 +1264,7 @@ impl eframe::App for App {
             });
         });
         self.poll_encoder_check();
+        self.poll_action();
         if let Some(error) = self.encoder_error.clone() {
             egui::Window::new("Encoder unavailable")
                 .collapsible(false)
@@ -1238,6 +1292,10 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             }),
+        // With vsync a hidden window (another workspace) can block in the
+        // buffer swap until the compositor draws it again, and is then
+        // reported as not responding. Redraws are still paced by winit.
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -1304,14 +1362,16 @@ mod tests {
             setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
+            action: None,
             update: Arc::new(Mutex::new(None)),
         }
     }
 
     fn wait_for_check(app: &mut App) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while app.encoder_check.is_some() {
+        while app.busy() {
             app.poll_encoder_check();
+            app.poll_action();
             assert!(std::time::Instant::now() < deadline, "Encoder check did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1349,6 +1409,7 @@ mod tests {
             setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
+            action: None,
             update: Arc::new(Mutex::new(None)),
         };
         app.apply(false);
@@ -1416,6 +1477,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(written("daemon-actions").lines().any(|a| a == "stop"));
+    }
+
+    #[test]
+    fn slow_restart_does_not_block_the_window() {
+        if !isolated("slow_restart_does_not_block_the_window",
+            "#!/bin/sh\nif [ \"$1\" = stop ]; then /usr/bin/sleep 2; fi\nexit 0\n") { return; }
+        fake_systemctl(3);
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.encoder_check.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            let polled = std::time::Instant::now();
+            app.poll_encoder_check();
+            assert!(polled.elapsed() < Duration::from_millis(500), "the restart ran on the GUI thread");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.busy());
+        wait_for_check(&mut app);
+        assert_eq!(app.message, "Settings saved — daemon restarted");
     }
 
     #[test]
@@ -1566,6 +1647,7 @@ mod tests {
             setup_error: String::new(),
             encoder_check: None,
             encoder_error: None,
+            action: None,
             update: Arc::new(Mutex::new(None)),
         };
         let ctx = egui::Context::default();

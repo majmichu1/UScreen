@@ -815,6 +815,12 @@ impl CaptureManager {
         // burning the whole bitrate budget on IDR frames.
         let gop = fps.max(1);
 
+        // NVENC can widen 8-bit input itself, which saves converting every
+        // frame on the CPU. Older ffmpeg has no such option.
+        let gpu_ten_bit = ten_bit
+            && encoder == "hevc_nvenc"
+            && crate::encoders::has_option(&encoder, "highbitdepth").await;
+
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
 
         if encoder.ends_with("_vaapi") {
@@ -868,7 +874,7 @@ impl CaptureManager {
                 "-vf".into(),
                 vaapi_filter(ten_bit).into(),
             ]);
-        } else if ten_bit {
+        } else if ten_bit && !gpu_ten_bit {
             // The FIFO carries 8-bit NV12, so 10-bit encoding needs a conversion
             // first. Done here rather than in the helper to keep the FIFO format
             // single: the helper stays the one thing that never has to know which
@@ -921,6 +927,9 @@ impl CaptureManager {
                 "-forced-idr".into(),
                 "1".into(),
             ]);
+            if gpu_ten_bit {
+                encoder_args.extend_from_slice(&["-highbitdepth".into(), "1".into()]);
+            }
             if ten_bit {
                 // The source is 8-bit — EVDI hands over ARGB8888 and there is
                 // no 10-bit path below us — so this adds no colour the desktop
