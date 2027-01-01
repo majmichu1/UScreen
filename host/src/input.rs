@@ -683,7 +683,10 @@ impl UInputDevice {
                 // HOVER — pen near screen, cursor follows without clicking.
                 // Requires no INPUT_PROP_DIRECT on the device (we removed it)
                 // so libinput classifies this as a tablet tool in proximity.
+                // Also assert BTN_TOUCH=0 so a hover sample after a dropped or
+                // cancelled tip-up can never leave the pen tip stuck down.
                 self.emit(EV_KEY, tool, 1)?;
+                self.emit(EV_KEY, BTN_TOUCH, 0)?;
                 self.emit(EV_ABS, ABS_X, x)?;
                 self.emit(EV_ABS, ABS_Y, y)?;
                 self.emit(EV_ABS, ABS_PRESSURE, 0)?;
@@ -712,6 +715,35 @@ impl UInputDevice {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Lift the pen tip in its own frame without leaving proximity.
+    fn inject_pen_tip_up(&mut self) -> Result<()> {
+        self.emit(EV_KEY, BTN_TOUCH, 0)?;
+        self.emit(EV_ABS, ABS_PRESSURE, 0)?;
+        self.syn()
+    }
+}
+
+fn norm_to_abs(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * COORD_MAX as f64).round() as i32
+}
+
+/// Map a 0..=COORD_MAX pen coordinate into an output's fractional slice of the
+/// desktop bounding box without truncating onto a neighboring monitor at the
+/// top or left edge.
+fn project_pointer_coord(origin: f64, span: f64, raw: i32) -> i32 {
+    let u = raw.clamp(0, COORD_MAX) as f64 / COORD_MAX as f64;
+    let lo = (origin * COORD_MAX as f64).ceil().clamp(0.0, COORD_MAX as f64) as i32;
+    let hi = ((origin + span) * COORD_MAX as f64).floor().clamp(0.0, COORD_MAX as f64) as i32;
+    let pos = ((origin + u * span) * COORD_MAX as f64).round() as i32;
+    if lo <= hi {
+        pos.clamp(lo, hi)
+    } else {
+        pos.clamp(0, COORD_MAX)
     }
 }
 
@@ -749,6 +781,133 @@ impl PenState {
     }
 }
 
+/// How the plain absolute pointer (`UScreen Pointer`) should map the pen's
+/// last position onto the desktop when the pen leaves proximity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointerArea {
+    /// Compositor maps the pointer directly to the target output (X11/GNOME),
+    /// so raw 0..65535 coordinates are already correct.
+    Direct,
+    /// Compositor spreads absolute pointers across the full desktop bounding
+    /// box (KWin/Hyprland): project into `(ox, oy, ow, oh)` fractions.
+    Region(f64, f64, f64, f64),
+    /// Output mapping is in flight or unavailable on a bounding-box desktop:
+    /// suppress pointer handoff rather than warping the cursor to the wrong
+    /// monitor (e.g. stale pen-only coordinates on the laptop screen).
+    Suppressed,
+}
+
+/// Some styluses (notably USI 2.0 pens with a rear eraser) report 8-bit
+/// (`0..=255`) or zero contact pressure on a 12-bit (`0..=4095`) pressure
+/// axis. Android normalizes by the device-wide 4095 maximum, leaving the
+/// eraser capped at ~6.2% (`255/4096`) or 0% (clamped to `1/4096`), which
+/// makes pressure-sensitive erasers draw a hairline stroke.
+///
+/// Detect those capped erasers from repeated contact samples and rescale them
+/// onto `1..=PEN_PRESSURE_MAX`, while leaving full-range pressure erasers
+/// untouched.
+const ERASER_8BIT_MIN: i32 = 254;
+const ERASER_8BIT_MAX: i32 = 256;
+const ERASER_CALIBRATION_SAMPLES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EraserPressureMode {
+    Unknown {
+        eight_bit_streak: u8,
+        eight_bit_peak: i32,
+        zero_streak: u8,
+    },
+    FullRange,
+    EightBit { ceiling: i32 },
+    NoPressure,
+}
+
+impl EraserPressureMode {
+    const fn new() -> Self {
+        Self::Unknown {
+            eight_bit_streak: 0,
+            eight_bit_peak: 0,
+            zero_streak: 0,
+        }
+    }
+
+    fn normalize(&mut self, raw: i32) -> i32 {
+        let p = raw.clamp(0, PEN_PRESSURE_MAX);
+        // Any sample above the 8-bit ceiling proves a real full-range eraser.
+        if p > ERASER_8BIT_MAX {
+            if matches!(*self, Self::EightBit { .. } | Self::NoPressure) {
+                info!(
+                    "Eraser reported {}/{} — switching back to full-range pressure",
+                    p, PEN_PRESSURE_MAX
+                );
+            }
+            *self = Self::FullRange;
+            return p;
+        }
+
+        match *self {
+            Self::FullRange => p,
+            Self::EightBit { ceiling } => {
+                let c = ceiling.max(p).max(1);
+                if c != ceiling {
+                    *self = Self::EightBit { ceiling: c };
+                }
+                if p == 0 {
+                    0
+                } else {
+                    ((p as i64 * PEN_PRESSURE_MAX as i64 + (c as i64 / 2)) / c as i64)
+                        .clamp(1, PEN_PRESSURE_MAX as i64) as i32
+                }
+            }
+            Self::NoPressure => {
+                if p == 0 {
+                    PEN_PRESSURE_MAX
+                } else {
+                    *self = Self::new();
+                    self.normalize(p)
+                }
+            }
+            Self::Unknown {
+                mut eight_bit_streak,
+                mut eight_bit_peak,
+                mut zero_streak,
+            } => {
+                if (ERASER_8BIT_MIN..=ERASER_8BIT_MAX).contains(&p) {
+                    eight_bit_streak = eight_bit_streak.saturating_add(1);
+                    eight_bit_peak = eight_bit_peak.max(p);
+                    zero_streak = 0;
+                    if eight_bit_streak >= ERASER_CALIBRATION_SAMPLES {
+                        let ceiling = eight_bit_peak;
+                        info!(
+                            "Eraser pressure capped at {}/{} — rescaling eraser to full range",
+                            ceiling, PEN_PRESSURE_MAX
+                        );
+                        *self = Self::EightBit { ceiling };
+                        return self.normalize(p);
+                    }
+                } else if p == 0 {
+                    zero_streak = zero_streak.saturating_add(1);
+                    eight_bit_streak = 0;
+                    if zero_streak >= ERASER_CALIBRATION_SAMPLES {
+                        info!("Eraser reports zero contact pressure — using full pressure for eraser strokes");
+                        *self = Self::NoPressure;
+                        return PEN_PRESSURE_MAX;
+                    }
+                } else {
+                    eight_bit_streak = 0;
+                    zero_streak = 0;
+                }
+                *self = Self::Unknown {
+                    eight_bit_streak,
+                    eight_bit_peak,
+                    zero_streak,
+                };
+                p
+            }
+        }
+    }
+}
+
 /// The pair of virtual input devices backing one tablet connection.
 struct InjectDevices {
     touch: Option<UInputDevice>,
@@ -767,7 +926,7 @@ struct InjectDevices {
     scroll_rest: (i32, i32),
     /// Sub-pixel remainder of pointer movement.
     rel_rest: (f64, f64),
-    last_pen_pos: (i32, i32),
+    last_pen_pos: Option<(i32, i32)>,
     /// Where the output the pen addresses sits on the desktop, as fractions
     /// of the whole desktop: (x, y, width, height).
     ///
@@ -777,19 +936,46 @@ struct InjectDevices {
     /// says — so parking it at the pen's own coordinates dropped the cursor
     /// somewhere else entirely, further left and lower the larger the rest
     /// of the desktop was (#18). Converting here puts it where the pen was.
-    pointer_area: Option<(f64, f64, f64, f64)>,
+    pointer_area: PointerArea,
     /// Bitmask of MT slots that currently have an active tracking ID
     /// (DOWN received, no matching UP yet). Bit N → slot N, up to slot 15.
     active_slots: u16,
     pen_state: PenState,
+    /// Active tablet tool key (`BTN_TOOL_PEN` or `BTN_TOOL_RUBBER`) while in
+    /// proximity, so switching ends leaves proximity cleanly first.
+    active_pen_tool: Option<u16>,
+    /// Rescales 8-bit/zero-pressure rear erasers onto `0..=PEN_PRESSURE_MAX`.
+    eraser_pressure: EraserPressureMode,
     /// S Pen side button currently held (BTN_STYLUS). Tracked so a held
     /// button is released cleanly if the connection drops.
     pen_button: bool,
 }
 
 impl InjectDevices {
+    /// Release a stuck pen tip without leaving proximity.
+    fn release_pen_tip(&mut self) {
+        if self.pen_state == PenState::Contact {
+            if let Some(ref mut dev) = self.pen {
+                if let Err(e) = dev.inject_pen_tip_up() {
+                    warn!("Failed to release pen tip: {}", e);
+                }
+            }
+            self.pen_state = PenState::Hover(Instant::now());
+        }
+    }
+
     fn release_pen(&mut self) {
-        if self.pen_state != PenState::Out {
+        if self.pen_state != PenState::Out || self.active_pen_tool.is_some() {
+            // If the tip is still down (dropped UP, disconnect, or mode switch
+            // mid-stroke), emit tip-up in its own frame first so libinput sees
+            // a clean zero-pressure tip release before proximity-out.
+            if self.pen_state == PenState::Contact {
+                if let Some(ref mut dev) = self.pen {
+                    if let Err(e) = dev.inject_pen_tip_up() {
+                        warn!("Failed to release pen tip: {}", e);
+                    }
+                }
+            }
             if let Some(ref mut dev) = self.pen {
                 if let Err(e) = dev.inject_pen(0, 0, 0, 0, 0, 4, false) {
                     warn!("Failed to release pen: {}", e);
@@ -797,6 +983,7 @@ impl InjectDevices {
             }
             self.pen_state = PenState::Out;
         }
+        self.active_pen_tool = None;
         if self.pen_button {
             if let Some(ref mut dev) = self.pen {
                 let _ = dev.emit(EV_KEY, BTN_STYLUS, 0);
@@ -810,27 +997,6 @@ impl InjectDevices {
         if self.pen_state.deadline(finger_down).is_some_and(|at| now >= at) {
             self.release_pen();
             self.handoff_pointer();
-        }
-    }
-
-    // Park the ordinary cursor where the pen actually left proximity.
-    fn handoff_pointer(&mut self) {
-        let (px, py) = self.last_pen_pos;
-        let (px, py) = match self.pointer_area {
-            Some((ox, oy, ow, oh)) => {
-                let u = px as f64 / COORD_MAX as f64;
-                let v = py as f64 / COORD_MAX as f64;
-                (
-                    ((ox + u * ow) * COORD_MAX as f64) as i32,
-                    ((oy + v * oh) * COORD_MAX as f64) as i32,
-                )
-            }
-            None => (px, py),
-        };
-        if let Some(ref mut dev) = self.pointer {
-            let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
-            let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
-            let _ = dev.syn();
         }
     }
 
@@ -854,6 +1020,7 @@ impl InjectDevices {
         self.active_slots = 0;
 
         self.release_pen();
+        self.last_pen_pos = None;
 
         if self.mouse_buttons != 0 {
             if let Some(ref mut dev) = self.mouse {
@@ -868,6 +1035,46 @@ impl InjectDevices {
         self.mouse_buttons = 0;
         self.rel_rest = (0.0, 0.0);
         self.scroll_rest = (0, 0);
+    }
+
+    /// Clear contacts, proximity, and pen/cursor handoff state on a mode
+    /// switch so pen-only coordinates cannot leak into display mode (or vice
+    /// versa) while the target output is coming up and settling.
+    fn reset_for_mode_switch(&mut self, suppress_pointer: bool) {
+        self.release_all();
+        if let Some(ref mut dev) = self.pen {
+            let _ = dev.emit(EV_KEY, BTN_TOUCH, 0);
+            let _ = dev.emit(EV_KEY, BTN_TOOL_PEN, 0);
+            let _ = dev.emit(EV_KEY, BTN_TOOL_RUBBER, 0);
+            let _ = dev.emit(EV_ABS, ABS_PRESSURE, 0);
+            let _ = dev.syn();
+        }
+        if suppress_pointer {
+            self.pointer_area = PointerArea::Suppressed;
+        }
+    }
+
+    /// Park the plain pointer at the pen's last position when the pen leaves
+    /// proximity, mapped into the target output's desktop region.
+    fn handoff_pointer(&mut self) {
+        let Some((px, py)) = self.last_pen_pos.take() else {
+            return;
+        };
+        let target = match self.pointer_area {
+            PointerArea::Region(ox, oy, ow, oh) => Some((
+                project_pointer_coord(ox, ow, px),
+                project_pointer_coord(oy, oh, py),
+            )),
+            PointerArea::Direct => Some((px, py)),
+            PointerArea::Suppressed => None,
+        };
+        if let Some((px, py)) = target {
+            if let Some(ref mut dev) = self.pointer {
+                let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
+                let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
+                let _ = dev.syn();
+            }
+        }
     }
 
     /// The touchpad-mode mouse, created on first use. `None` when uinput is
@@ -956,9 +1163,6 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
 /// Setting the property directly takes effect immediately, and KWin persists it
 /// itself.
 async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Option<u32>) -> Option<String> {
-    if crate::hyprland::active() {
-        return map_devices_on_hyprland(pen_only, ident, card).await;
-    }
     if crate::gnome::active() {
         return map_devices_on_gnome(pen_only, ident, card).await;
     }
@@ -1045,38 +1249,32 @@ async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Opt
 
 /// The Hyprland counterpart of the KWin mapping above. Only touch and pen are
 /// pinned: the pointer device is handled by `pointer_area` either way.
+///
+/// Waits until the target output exists and the surrounding monitor layout
+/// settles (e.g. after `hypr_helper` applies its mode and any monitor-profile
+/// daemon finishes moving the output) before binding by output name.
 async fn map_devices_on_hyprland(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
-) -> Option<String> {
-    let connectors = crate::vdisplay::evdi_connectors();
-    let output = if pen_only {
-        let all: Vec<String> = connectors.into_iter().map(|c| c.name).collect();
+) -> Option<(String, Option<(f64, f64, f64, f64)>)> {
+    let settled = if pen_only {
+        let all = crate::vdisplay::output_names(None);
         crate::hyprland::primary_output(&all).await
     } else {
-        let mine: Vec<String> = connectors
-            .into_iter()
-            .filter(|c| card.is_none_or(|want| c.card == want))
-            .map(|c| c.name)
-            .collect();
-        crate::hyprland::wait_on(&mine, std::time::Duration::from_secs(10)).await
+        let mine = crate::vdisplay::output_names(card);
+        crate::hyprland::wait_on_settled(&mine, std::time::Duration::from_secs(10)).await
     };
-    let Some(output) = output else {
+    let Some((output, monitors)) = settled else {
         warn!("Hyprland has no output to map onto — touch and pen will address the whole desktop");
         return None;
     };
     let names = [ident.touch.as_str(), ident.pen.as_str()];
-    for attempt in 0..20 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        if crate::hyprland::map_devices(&names, &output).await >= names.len() {
-            return Some(output);
-        }
+    if crate::hyprland::map_devices_with_retry(&names, &output).await < names.len() {
+        warn!("Hyprland did not list both input devices within 5s — mapping incomplete");
     }
-    warn!("Hyprland did not list both input devices within 5s — mapping incomplete");
-    Some(output)
+    let area = crate::hyprland::output_area_from_monitors(&monitors, &output);
+    Some((output, area))
 }
 
 /// GNOME on Wayland: per-device settings keyed on the EDID triple; see
@@ -1152,17 +1350,29 @@ async fn map_and_note_area(
     card: Option<u32>,
     devices: &Arc<std::sync::Mutex<InjectDevices>>,
 ) -> Option<String> {
-    let output = map_devices_to_output(pen_only, ident, card).await;
-    let area = match output.as_deref() {
-        Some(o) if crate::hyprland::active() => crate::hyprland::output_area(o).await,
-        // Mapped to the output itself (xinput) or left to the desktop
-        // (GNOME): the pen's own coordinates are already the right ones.
-        Some(_) if crate::gnome::active() || crate::x11::active() => None,
-        Some(o) => output_area_on_desktop(o).await,
-        None => None,
+    let hypr = crate::hyprland::active();
+    let (output, area) = if hypr {
+        match map_devices_on_hyprland(pen_only, ident, card).await {
+            Some((o, a)) => (Some(o), a),
+            None => (None, None),
+        }
+    } else {
+        let output = map_devices_to_output(pen_only, ident, card).await;
+        let area = match output.as_deref() {
+            // Mapped to the output itself (xinput) or left to the desktop
+            // (GNOME): the pen's own coordinates are already the right ones.
+            Some(_) if crate::gnome::active() || crate::x11::active() => None,
+            Some(o) => output_area_on_desktop(o).await,
+            None => None,
+        };
+        (output, area)
     };
     if let Ok(mut guard) = devices.lock() {
-        guard.pointer_area = area;
+        guard.pointer_area = match area {
+            Some((x, y, w, h)) => PointerArea::Region(x, y, w, h),
+            None if hypr => PointerArea::Suppressed,
+            None => PointerArea::Direct,
+        };
     }
     if let Some((x, y, w, h)) = area {
         info!(
@@ -1387,11 +1597,17 @@ impl InputServer {
                 mouse_buttons: 0,
                 scroll_rest: (0, 0),
                 rel_rest: (0.0, 0.0),
-                last_pen_pos: (0, 0),
+                last_pen_pos: None,
                 active_slots: 0,
                 pen_state: PenState::Out,
+                active_pen_tool: None,
+                eraser_pressure: EraserPressureMode::new(),
                 pen_button: false,
-                pointer_area: None,
+                pointer_area: if crate::hyprland::active() {
+                    PointerArea::Suppressed
+                } else {
+                    PointerArea::Direct
+                },
             }
         })
         .await
@@ -1405,11 +1621,17 @@ impl InputServer {
             mouse_buttons: 0,
             scroll_rest: (0, 0),
             rel_rest: (0.0, 0.0),
-            last_pen_pos: (0, 0),
+            last_pen_pos: None,
             active_slots: 0,
             pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: false,
-            pointer_area: None,
+            pointer_area: if crate::hyprland::active() {
+                PointerArea::Suppressed
+            } else {
+                PointerArea::Direct
+            },
         });
         let uinput = Arc::new(std::sync::Mutex::new(devices));
 
@@ -1424,23 +1646,66 @@ impl InputServer {
             let ident_map = ident.clone();
             let initial = *mode_rx.borrow_and_update();
             let card0 = *card_rx.borrow_and_update();
+            let hypr_active = crate::hyprland::active();
+            let mut hypr_changes = crate::hyprland::output_changes();
             let mut output_changes = crate::x11::output_changes();
             let mut device_changes = crate::x11::device_changes();
-            // The first mapping waits for the virtual display to be enabled
-            // like every later one, so it runs in the background rather than
-            // holding up the accept loop below.
+            // Every mapping runs as a cancellable background job so a mode
+            // switch, helper reconnect, or Hyprland monitor/reload event
+            // cancels any stale wait and re-applies cleanly.
             tokio::spawn(async move {
-                let mut last_output = map_and_note_area(initial, &ident_map, card0, &devices).await;
+                let mut last_output: Option<String> = None;
+                let spawn_map = |pen_only: bool, card: Option<u32>| {
+                    if !pen_only && card.is_none() {
+                        return None;
+                    }
+                    let ident = ident_map.clone();
+                    let devices = devices.clone();
+                    Some(tokio::spawn(async move {
+                        map_and_note_area(pen_only, &ident, card, &devices).await
+                    }))
+                };
+
+                let mut active_job = spawn_map(initial, card0);
+
                 loop {
-                    tokio::select! {
-                        r = mode_rx.changed() => { if r.is_err() { break; } }
-                        r = card_rx.changed() => { if r.is_err() { break; } }
+                    let (reset_cursor, release_only) = tokio::select! {
+                        res = async {
+                            match active_job.as_mut() {
+                                Some(h) => h.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            active_job = None;
+                            if let Ok(output) = res { last_output = output; }
+                            continue;
+                        }
+                        r = mode_rx.changed() => {
+                            if r.is_err() { break; }
+                            (true, false)
+                        }
+                        r = card_rx.changed() => {
+                            if r.is_err() { break; }
+                            (!*mode_rx.borrow(), false)
+                        }
+                        r = async {
+                            match hypr_changes.as_mut() {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if r.is_err() { hypr_changes = None; continue; }
+                            (false, false)
+                        }
                         r = async {
                             match output_changes.as_mut() {
                                 Some(rx) => rx.changed().await,
                                 None => std::future::pending().await,
                             }
-                        } => { if r.is_err() { output_changes = None; continue; } }
+                        } => {
+                            if r.is_err() { output_changes = None; continue; }
+                            (false, true)
+                        }
                         r = async {
                             match device_changes.as_mut() {
                                 Some(rx) => rx.changed().await,
@@ -1464,22 +1729,33 @@ impl InputServer {
                             }
                             continue;
                         }
-                    }
+                    };
+
                     let pen_only = *mode_rx.borrow();
                     let card = *card_rx.borrow();
-                    if let Ok(mut guard) = devices.lock() {
-                        guard.release_all();
+                    if let Some(h) = active_job.take() {
+                        h.abort();
                     }
-                    // Leaving display mode tears the virtual output down and
-                    // entering it brings the output back. map_devices_to_output
-                    // waits for the output it needs to actually be enabled, so
-                    // a mode change during the wait simply restarts it.
+                    if let Ok(mut guard) = devices.lock() {
+                        if reset_cursor {
+                            guard.reset_for_mode_switch(hypr_active);
+                        } else if release_only {
+                            guard.release_all();
+                        }
+                    }
+                    if !pen_only && card.is_none() {
+                        last_output = None;
+                        continue;
+                    }
                     info!(
                         "Mode is now {} — remapping input devices{}",
                         if pen_only { "pen-only" } else { "second screen" },
                         card.map(|c| format!(" (card{})", c)).unwrap_or_default()
                     );
-                    last_output = map_and_note_area(pen_only, &ident_map, card, &devices).await;
+                    active_job = spawn_map(pen_only, card);
+                }
+                if let Some(h) = active_job {
+                    h.abort();
                 }
             });
         }
@@ -1719,6 +1995,7 @@ async fn handle_connection(
     // unstoppable scrolling.
     if let Ok(mut guard) = uinput.lock() {
         guard.release_all();
+        guard.eraser_pressure = EraserPressureMode::new();
     }
 
     Ok(())
@@ -1766,13 +2043,22 @@ fn handle_event(
             action,
             slot,
         } => {
-            let abs_x = (x * COORD_MAX as f64) as i32;
-            let abs_y = (y * COORD_MAX as f64) as i32;
+            let abs_x = norm_to_abs(x);
+            let abs_y = norm_to_abs(y);
             let abs_pressure = (pressure * 4096.0) as i32;
 
             if let Ok(mut guard) = uinput.lock() {
+                let bit = 1u16 << (slot.min(15) as u16);
                 if action == 0 {
                     guard.expire_pen(Instant::now(), true);
+                } else if action == 1
+                    && (guard.active_slots & bit) == 0
+                    && guard.pen_state == PenState::Contact
+                {
+                    // Older tablet apps emit a touch UP for an inactive slot on
+                    // stylus ACTION_CANCEL instead of a pen UP. Lift the stuck
+                    // pen tip so the compositor does not keep a tablet grab.
+                    guard.release_pen_tip();
                 }
                 let ok = if let Some(ref mut dev) = guard.touch {
                     match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
@@ -1788,7 +2074,6 @@ fn handle_event(
                     false
                 };
                 if ok {
-                    let bit = 1u16 << (slot.min(15) as u16);
                     match action {
                         0 => guard.active_slots |= bit,
                         1 => guard.active_slots &= !bit,
@@ -1806,10 +2091,14 @@ fn handle_event(
             eraser,
             action,
         } => {
-            let abs_x = (x * COORD_MAX as f64) as i32;
-            let abs_y = (y * COORD_MAX as f64) as i32;
+            let abs_x = norm_to_abs(x);
+            let abs_y = norm_to_abs(y);
             note_pen_action(action);
-            let abs_pressure = (pressure * 4096.0) as i32;
+            let abs_pressure = if pressure.is_finite() {
+                (pressure.clamp(0.0, 1.0) * PEN_PRESSURE_MAX as f64).round() as i32
+            } else {
+                0
+            };
             // Already degrees, as the tablet computes them. This used to
             // multiply by 180/π on the assumption they were radians, which
             // squashed a pen laid flat at 90° down to 57°.
@@ -1818,13 +2107,83 @@ fn handle_event(
 
             if let Ok(mut guard) = uinput.lock() {
                 if action == 4 {
-                    if matches!(guard.pen_state, PenState::Hover(_) | PenState::Contact) {
+                    if guard.pen_state == PenState::Contact {
+                        // Hover-exit while in contact means the tip-up was
+                        // missed (e.g. Android ACTION_CANCEL). Lift BTN_TOUCH
+                        // immediately instead of holding it through the exit
+                        // grace window.
+                        guard.release_pen_tip();
+                    }
+                    if matches!(guard.pen_state, PenState::Hover(_)) {
                         guard.pen_state = PenState::Exiting(Instant::now());
                     }
                     return;
                 }
+                let tool = if eraser { BTN_TOOL_RUBBER } else { BTN_TOOL_PEN };
+                if action == 1 {
+                    // An orphan UP when already out of proximity must not
+                    // fabricate Hover or an active tool that was never
+                    // asserted in the kernel.
+                    if guard.pen_state == PenState::Out && guard.active_pen_tool.is_none() {
+                        return;
+                    }
+                    let tool_changed = guard.active_pen_tool.is_some_and(|prev| prev != tool);
+                    let ok = if let Some(ref mut dev) = guard.pen {
+                        match dev.inject_pen(abs_x, abs_y, 0, tilt_x_deg, tilt_y_deg, 1, eraser) {
+                            Ok(_) => true,
+                            Err(e) => { warn!("Failed to inject pen: {}", e); false }
+                        }
+                    } else {
+                        info!("Pen UP   at ({}, {})", abs_x, abs_y);
+                        false
+                    };
+                    if ok {
+                        guard.last_pen_pos = Some((abs_x, abs_y));
+                        guard.pen_state = PenState::Hover(Instant::now());
+                        if tool_changed {
+                            // Tool flipped during lift: leave proximity with
+                            // the previous tool in its own frame so the kernel
+                            // never stays latched on the old tool.
+                            guard.release_pen();
+                        }
+                    }
+                    return;
+                }
+                if matches!(action, 0 | 2 | 3)
+                    && guard.active_pen_tool.is_some_and(|prev| prev != tool)
+                {
+                    // Leave proximity with the old tool (lifting BTN_TOUCH
+                    // first if in contact) in its own SYN frame so libinput
+                    // never sees BTN_TOOL_PEN and BTN_TOOL_RUBBER active at
+                    // the same time.
+                    guard.release_pen();
+                } else if action == 0 && guard.pen_state == PenState::Contact {
+                    // A fresh DOWN while still in Contact means the previous
+                    // UP was dropped; lift BTN_TOUCH in its own frame first.
+                    guard.release_pen_tip();
+                }
+                let effective_pressure = if eraser && matches!(action, 0 | 2) {
+                    guard.eraser_pressure.normalize(abs_pressure)
+                } else {
+                    abs_pressure
+                };
+                let inject_action = if action == 2
+                    && (guard.active_pen_tool != Some(tool) || guard.pen_state != PenState::Contact)
+                {
+                    0
+                } else {
+                    action
+                };
                 let ok = if let Some(ref mut dev) = guard.pen {
-                    match dev.inject_pen(abs_x, abs_y, abs_pressure, tilt_x_deg, tilt_y_deg, action, eraser) {
+                    match dev.inject_pen(
+                        abs_x,
+                        abs_y,
+                        effective_pressure,
+                        tilt_x_deg,
+                        tilt_y_deg,
+                        inject_action,
+                        eraser,
+                    ) {
                         Ok(_) => true,
                         Err(e) => { warn!("Failed to inject pen: {}", e); false }
                     }
@@ -1838,12 +2197,13 @@ fn handle_event(
                 };
                 if ok {
                     // Lift included: its position is the last the pen was seen at.
-                    if matches!(action, 0..=3) {
-                        guard.last_pen_pos = (abs_x, abs_y);
+                    if matches!(action, 0 | 2 | 3) {
+                        guard.last_pen_pos = Some((abs_x, abs_y));
+                        guard.active_pen_tool = Some(tool);
                     }
                     match action {
                         0 | 2 => guard.pen_state = PenState::Contact,
-                        1 | 3 => guard.pen_state = PenState::Hover(Instant::now()),
+                        3 => guard.pen_state = PenState::Hover(Instant::now()),
                         5 | 6 => {
                             guard.pen_button = action == 5;
                             if matches!(guard.pen_state, PenState::Hover(_)) {
@@ -2040,10 +2400,12 @@ mod tests {
             mouse_buttons: 0,
             scroll_rest: (0, 0),
             rel_rest: (0.0, 0.0),
-            last_pen_pos: (0, 0),
-            pointer_area: None,
+            last_pen_pos: None,
+            pointer_area: PointerArea::Direct,
             active_slots: 0,
             pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
             pen_button: false,
         }))
     }
@@ -2379,5 +2741,366 @@ mod tests {
         assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
         assert!(f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
         assert!(f[3].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+    }
+
+    #[test]
+    fn mode_switch_resets_pen_only_cursor_state_and_suppresses_stale_handoff() {
+        let (pen_dev, pen_path) = device_over_file("modeswitch-pen");
+        let (ptr_dev, ptr_path) = device_over_file("modeswitch-ptr");
+        let mut devs = InjectDevices {
+            touch: None,
+            pen: Some(pen_dev),
+            pointer: Some(ptr_dev),
+            mouse: None,
+            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
+            mouse_product: PRODUCT_TOUCHPAD,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: Some((30_000, 40_000)),
+            pointer_area: PointerArea::Region(0.0, 0.0, 1.0, 1.0), // eDP-1 in pen-only mode
+            active_slots: 0,
+            pen_state: PenState::Contact,
+            active_pen_tool: Some(BTN_TOOL_PEN),
+            eraser_pressure: EraserPressureMode::new(),
+            pen_button: true,
+        };
+
+        // Switching from pen-only to display mode on Hyprland clears proximity,
+        // button state, last_pen_pos, and suppresses pointer handoff until the
+        // new output settles.
+        devs.reset_for_mode_switch(true);
+        assert!(devs.pen_state == PenState::Out);
+        assert!(!devs.pen_button);
+        assert_eq!(devs.last_pen_pos, None);
+        assert_eq!(devs.pointer_area, PointerArea::Suppressed);
+
+        // A hover-exit during the transition must not warp the pointer onto eDP-1.
+        devs.handoff_pointer();
+        devs.last_pen_pos = Some((10_000, 20_000));
+        devs.handoff_pointer();
+        assert!(frames(&ptr_path).is_empty(), "suppressed pointer handoff must emit no events");
+
+        // Once USCREEN-1 settles at a region (e.g. below eDP-1), handoff projects
+        // into that region and consumes last_pen_pos.
+        devs.pointer_area = PointerArea::Region(0.0, 0.5, 0.5, 0.5);
+        devs.last_pen_pos = Some((COORD_MAX / 2, COORD_MAX / 2));
+        devs.handoff_pointer();
+        assert_eq!(devs.last_pen_pos, None);
+        // A second stray hover-exit without a fresh pen sample emits nothing.
+        devs.handoff_pointer();
+
+        let pen_frames = frames(&pen_path);
+        let ptr_frames = frames(&ptr_path);
+        let _ = std::fs::remove_file(&pen_path);
+        let _ = std::fs::remove_file(&ptr_path);
+
+        assert!(
+            pen_frames.iter().any(|f| f.contains(&(EV_KEY, BTN_TOOL_PEN, 0))
+                && f.contains(&(EV_KEY, BTN_TOUCH, 0))),
+            "mode switch must leave pen proximity cleanly"
+        );
+        assert!(
+            pen_frames.iter().any(|f| f.contains(&(EV_KEY, BTN_STYLUS, 0))),
+            "mode switch must release held stylus button"
+        );
+        assert_eq!(ptr_frames.len(), 1);
+        let expected_x = ((0.0 + 0.5 * 0.5) * COORD_MAX as f64) as i32;
+        let expected_y = ((0.5 + 0.5 * 0.5) * COORD_MAX as f64) as i32;
+        assert!((ptr_frames[0][0].2 - expected_x).abs() <= 1);
+        assert!((ptr_frames[0][1].2 - expected_y).abs() <= 1);
+    }
+
+    #[test]
+    fn edge_coordinates_cover_full_output_and_handoff_stays_inside_top_bar() {
+        assert_eq!(norm_to_abs(0.0), 0);
+        assert_eq!(norm_to_abs(1.0), COORD_MAX);
+        assert_eq!(norm_to_abs(-0.2), 0);
+        assert_eq!(norm_to_abs(1.2), COORD_MAX);
+        assert_eq!(norm_to_abs(f64::NAN), 0);
+
+        // Tablet output positioned below an upper monitor: (-380, 1080) 1400x920
+        // inside a 5280x2000 desktop spanning [-2560..2720] x [0..2000].
+        let (ox, oy, ow, oh) = (2180.0 / 5280.0, 1080.0 / 2000.0, 1400.0 / 5280.0, 920.0 / 2000.0);
+        let (ptr_dev, ptr_path) = device_over_file("edge-handoff");
+        let mut devs = InjectDevices {
+            touch: None,
+            pen: None,
+            pointer: Some(ptr_dev),
+            mouse: None,
+            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
+            mouse_product: PRODUCT_TOUCHPAD,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: Some((0, 0)),
+            pointer_area: PointerArea::Region(ox, oy, ow, oh),
+            active_slots: 0,
+            pen_state: PenState::Out,
+            active_pen_tool: None,
+            eraser_pressure: EraserPressureMode::new(),
+            pen_button: false,
+        };
+        devs.handoff_pointer();
+        devs.last_pen_pos = Some((COORD_MAX, COORD_MAX));
+        devs.handoff_pointer();
+
+        let f = frames(&ptr_path);
+        let _ = std::fs::remove_file(&ptr_path);
+        assert_eq!(f.len(), 2);
+        // Top-left handoff must not truncate onto the monitor to the left or above.
+        let top_x = -2560.0 + (f[0][0].2 as f64 / COORD_MAX as f64) * 5280.0;
+        let top_y = (f[0][1].2 as f64 / COORD_MAX as f64) * 2000.0;
+        assert!((-380.0..-379.0).contains(&top_x), "got top_x={top_x}");
+        assert!((1080.0..1081.0).contains(&top_y), "got top_y={top_y}");
+        // Bottom-right stays within the output's bottom-right edge.
+        let bot_x = -2560.0 + (f[1][0].2 as f64 / COORD_MAX as f64) * 5280.0;
+        let bot_y = (f[1][1].2 as f64 / COORD_MAX as f64) * 2000.0;
+        assert!(bot_x <= 1020.0 && bot_x > 1019.0, "got bot_x={bot_x}");
+        assert!(bot_y <= 2000.0 && bot_y > 1999.0, "got bot_y={bot_y}");
+    }
+
+    #[test]
+    fn dropped_pen_up_releases_tip_on_hover_exit_cancel_and_disconnect() {
+        // 1. Hover after a missed UP explicitly releases BTN_TOUCH and pressure.
+        let (dev1, p1) = device_over_file("pen-hover-after-down");
+        let u1 = devices_with_pen(dev1);
+        send_pen(&u1, 0);
+        send_pen(&u1, 3);
+        assert!(matches!(u1.lock().unwrap().pen_state, PenState::Hover(_)));
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(f1.len(), 3);
+        assert!(f1[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f1[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+
+        // 2. Hover-exit directly from Contact lifts BTN_TOUCH immediately
+        //    (before the exit grace period) and leaves proximity on expiry.
+        let (dev2, p2) = device_over_file("pen-exit-from-contact");
+        let u2 = devices_with_pen(dev2);
+        send_pen(&u2, 0);
+        send_pen(&u2, 4);
+        assert_eq!(frames(&p2).len(), 3, "tip-up must be emitted immediately on hover-exit from contact");
+        assert!(frames(&p2)[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(frames(&p2)[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(!frames(&p2)[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        {
+            let mut d = u2.lock().unwrap();
+            let PenState::Exiting(at) = d.pen_state else { panic!("expected exiting") };
+            d.expire_pen(at + PEN_EXIT_GRACE, false);
+            assert!(d.pen_state == PenState::Out);
+        }
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(f2.len(), 4);
+        assert!(f2[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+
+        // 3. Spurious Touch UP for an inactive slot (older APK ACTION_CANCEL)
+        //    releases a stuck pen tip and lets hover proximity expire.
+        let (dev3, p3) = device_over_file("pen-cancel-touch-up");
+        let u3 = devices_with_pen(dev3);
+        let (mode_tx, _) = watch::channel(false);
+        send_pen(&u3, 0);
+        handle_event(
+            InputEvent::Touch { x: 0.5, y: 0.01, pressure: 0.0, action: 1, slot: 0 },
+            &u3, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+        );
+        {
+            let mut d = u3.lock().unwrap();
+            let PenState::Hover(at) = d.pen_state else { panic!("expected hover after cancel") };
+            d.expire_pen(at + PEN_HOVER_TIMEOUT, false);
+            assert!(d.pen_state == PenState::Out);
+        }
+        let f3 = frames(&p3);
+        let _ = std::fs::remove_file(&p3);
+        assert_eq!(f3.len(), 4);
+        assert!(f3[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && f3[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(f3[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+
+        // 4. Forced release_pen() from Contact splits tip-up from proximity-out.
+        let (dev4, p4) = device_over_file("pen-release-from-contact");
+        let u4 = devices_with_pen(dev4);
+        send_pen(&u4, 0);
+        u4.lock().unwrap().release_pen();
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(f4.len(), 4, "down (2) + tip-up (1) + proximity-out (1)");
+        assert!(f4[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && f4[2].contains(&(EV_ABS, ABS_PRESSURE, 0)));
+        assert!(!f4[2].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f4[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+    }
+
+    #[test]
+    fn capped_eraser_pressure_rescales_without_affecting_full_range_or_pen_tip() {
+        let send = |devices: &Arc<std::sync::Mutex<InjectDevices>>, pressure: f64, eraser: bool, action: u8| {
+            let (mode_tx, _) = watch::channel(false);
+            handle_event(
+                InputEvent::Pen {
+                    x: 0.5, y: 0.5, pressure, tilt_x: 0.0, tilt_y: 0.0, eraser, action,
+                },
+                devices, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+            );
+        };
+        let pressure_of = |frame: &Vec<(u16, u16, i32)>| {
+            frame.iter().find(|e| e.0 == EV_ABS && e.1 == ABS_PRESSURE).map(|e| e.2)
+        };
+
+        // 1. 8-bit (0..255) eraser on a 12-bit (0..4095) axis: calibrates after
+        //    3 ceiling samples, preserves proportional lift-off decay, and starts
+        //    subsequent strokes at full pressure immediately.
+        let (dev1, p1) = device_over_file("eraser-8bit");
+        let u1 = devices_with_pen(dev1);
+        send(&u1, 255.0 / 4095.0, true, 0); // down (2 frames)
+        send(&u1, 255.0 / 4095.0, true, 2); // move 2
+        send(&u1, 255.0 / 4095.0, true, 2); // move 3 -> calibrated to EightBit(255)
+        send(&u1, 223.0 / 4095.0, true, 2); // lift-off decay (~87.5%)
+        send(&u1, 195.0 / 4095.0, true, 2); // lift-off decay (~76.5%)
+        send(&u1, 0.0, true, 1);            // up
+        send(&u1, 255.0 / 4095.0, true, 0); // second stroke down (2 frames)
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(pressure_of(&f1[3]), Some(PEN_PRESSURE_MAX), "calibrated 0xff reaches full pressure");
+        assert_eq!(pressure_of(&f1[4]), Some(3582), "0xdf scales proportionally");
+        assert_eq!(pressure_of(&f1[5]), Some(3132), "0xc3 scales proportionally");
+        assert_eq!(pressure_of(&f1[6]), Some(0), "lift stays zero");
+        assert_eq!(pressure_of(&f1[8]), Some(PEN_PRESSURE_MAX), "next stroke starts at full pressure");
+
+        // 2. Zero-pressure binary eraser escalates to full pressure while
+        //    keeping lift/hover at 0.
+        let (dev2, p2) = device_over_file("eraser-zero");
+        let u2 = devices_with_pen(dev2);
+        send(&u2, 0.0, true, 0);
+        send(&u2, 0.0, true, 2);
+        send(&u2, 0.0, true, 2); // 3rd zero sample -> NoPressure
+        send(&u2, 0.0, true, 1); // up stays 0
+        send(&u2, 0.0, true, 3); // hover stays 0
+        send(&u2, 0.0, true, 0); // next stroke starts at full pressure
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(pressure_of(&f2[3]), Some(PEN_PRESSURE_MAX));
+        assert_eq!(pressure_of(&f2[4]), Some(0));
+        assert_eq!(pressure_of(&f2[5]), Some(0));
+        assert_eq!(pressure_of(&f2[7]), Some(PEN_PRESSURE_MAX));
+
+        // 3. Real full-range pressure eraser passes through untouched, even
+        //    if it later touches lightly around 255/4095.
+        let (dev3, p3) = device_over_file("eraser-fullrange");
+        let u3 = devices_with_pen(dev3);
+        send(&u3, 0.5, true, 0);
+        for _ in 0..4 {
+            send(&u3, 255.0 / 4095.0, true, 2);
+        }
+        let f3 = frames(&p3);
+        let _ = std::fs::remove_file(&p3);
+        assert_eq!(pressure_of(&f3[1]), Some(2048));
+        assert_eq!(pressure_of(&f3[5]), Some(255), "full-range eraser must never rescale");
+
+        // 4. Pen tip (eraser=false) is never rescaled.
+        let (dev4, p4) = device_over_file("pen-tip-no-rescale");
+        let u4 = devices_with_pen(dev4);
+        send(&u4, 255.0 / 4095.0, false, 0);
+        for _ in 0..4 {
+            send(&u4, 255.0 / 4095.0, false, 2);
+        }
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(pressure_of(&f4[5]), Some(255), "pen tip must never rescale");
+    }
+
+    #[test]
+    fn switching_between_pen_and_eraser_emits_proximity_out_first() {
+        let (dev, path) = device_over_file("pen-eraser-switch");
+        let u = devices_with_pen(dev);
+        let (mode_tx, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+
+        // Pen tip enters proximity and lifts (stays hovering with BTN_TOOL_PEN=1).
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, eraser: false, action: 0 },
+            &u, &None, &mode_tx, &latency,
+        );
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, eraser: false, action: 1 },
+            &u, &None, &mode_tx, &latency,
+        );
+        // Immediately switch to eraser hover before proximity times out.
+        handle_event(
+            InputEvent::Pen { x: 0.5, y: 0.5, pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, eraser: true, action: 3 },
+            &u, &None, &mode_tx, &latency,
+        );
+
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 5, "pen down (2) + pen up (1) + proximity-out (1) + eraser hover (1)");
+        assert!(f[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)) && f[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f[4].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+    }
+
+    #[test]
+    fn tool_transition_state_machine_never_latches_tool_or_touch() {
+        let send = |u: &Arc<std::sync::Mutex<InjectDevices>>, pressure: f64, eraser: bool, action: u8| {
+            let (mode_tx, _) = watch::channel(false);
+            handle_event(
+                InputEvent::Pen {
+                    x: 0.5, y: 0.5, pressure, tilt_x: 0.0, tilt_y: 0.0, eraser, action,
+                },
+                u, &None, &mode_tx, &crate::latency::LatencyTracker::new(),
+            );
+        };
+
+        // 1. Mid-contact flip (missed UP on eraser before pen tip DOWN):
+        //    emits tip-up frame, then proximity-out frame, then pen-in + pen-down.
+        let (dev1, p1) = device_over_file("flip-from-contact");
+        let u1 = devices_with_pen(dev1);
+        send(&u1, 0.5, true, 0);  // eraser down (2 frames)
+        send(&u1, 0.5, false, 0); // pen down with no eraser UP
+        let f1 = frames(&p1);
+        let _ = std::fs::remove_file(&p1);
+        assert_eq!(f1.len(), 6, "eraser down(2) + tip-up(1) + prox-out(1) + pen down(2)");
+        assert!(f1[2].contains(&(EV_KEY, BTN_TOUCH, 0)) && !f1[2].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)));
+        assert!(f1[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)) && f1[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f1[4].contains(&(EV_KEY, BTN_TOOL_PEN, 1)) && !f1[4].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+        assert!(f1[5].contains(&(EV_KEY, BTN_TOUCH, 1)));
+
+        // 2. UP arriving with mismatched eraser flag must not desync active_pen_tool
+        //    or leave BTN_TOOL_RUBBER latched when the pen tip enters next.
+        let (dev2, p2) = device_over_file("flip-mismatched-up");
+        let u2 = devices_with_pen(dev2);
+        send(&u2, 0.5, true, 0);  // eraser down (2 frames)
+        send(&u2, 0.0, false, 1); // UP reports pen instead of eraser -> tip-up + prox-out
+        assert!(u2.lock().unwrap().active_pen_tool.is_none());
+        assert!(u2.lock().unwrap().pen_state == PenState::Out);
+        send(&u2, 0.0, false, 3); // pen hover enters cleanly
+        let f2 = frames(&p2);
+        let _ = std::fs::remove_file(&p2);
+        assert_eq!(f2.len(), 5, "eraser down(2) + tip-up(1) + prox-out(1) + pen hover(1)");
+        assert!(f2[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f2[3].contains(&(EV_KEY, BTN_TOOL_RUBBER, 0)) && f2[3].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+        assert!(f2[4].contains(&(EV_KEY, BTN_TOOL_PEN, 1)));
+
+        // 3. Orphan UP while Out emits nothing and keeps state Out.
+        let (dev3, p3) = device_over_file("orphan-up");
+        let u3 = devices_with_pen(dev3);
+        send(&u3, 0.0, true, 1);
+        assert!(u3.lock().unwrap().pen_state == PenState::Out);
+        assert!(u3.lock().unwrap().active_pen_tool.is_none());
+        assert!(frames(&p3).is_empty());
+        let _ = std::fs::remove_file(&p3);
+
+        // 4. Missed UP followed by same-tool DOWN lifts BTN_TOUCH in its own
+        //    frame first; MOVE after Hover re-asserts BTN_TOUCH=1.
+        let (dev4, p4) = device_over_file("missed-up-same-tool");
+        let u4 = devices_with_pen(dev4);
+        send(&u4, 0.5, false, 0); // down (2)
+        send(&u4, 0.5, false, 0); // missed UP -> tip-up (1) + down (2)
+        send(&u4, 0.0, false, 3); // hover (1) -> BTN_TOUCH=0
+        send(&u4, 0.5, false, 2); // move without DOWN -> promoted to down (2)
+        let f4 = frames(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert_eq!(f4.len(), 8);
+        assert!(f4[2].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f4[4].contains(&(EV_KEY, BTN_TOUCH, 1)));
+        assert!(f4[5].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(f4[7].contains(&(EV_KEY, BTN_TOUCH, 1)));
     }
 }

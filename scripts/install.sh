@@ -138,6 +138,11 @@ build_if_needed() {
     if [ ! -f "$PROJECT_DIR/target/release/uscreen" ]; then
         info "Building from source (needs rust + gcc)..."
         make -C "$PROJECT_DIR" build
+    elif [ ! -x "$PROJECT_DIR/host/hypr/hypr_helper" ] && \
+         command -v make >/dev/null && command -v gcc >/dev/null && \
+         command -v wayland-scanner >/dev/null && pkg-config --exists wayland-client 2>/dev/null; then
+        # A previous cargo build or EVDI-only build may lack this helper.
+        make -C "$PROJECT_DIR" build-hypr-helper
     fi
 }
 
@@ -150,17 +155,40 @@ install_files() {
         src_bin="$PROJECT_DIR/target/release"
     fi
 
-    rm -f "$BIN_DIR/uscreen" "$BIN_DIR/uscreen-gui" "$BIN_DIR/evdi_helper"
-    cp "$src_bin/uscreen" "$BIN_DIR/uscreen"
-    cp "$src_bin/uscreen-gui" "$BIN_DIR/uscreen-gui" 2>/dev/null || warn "uscreen-gui not found, skipping"
+    # Remove each target only right before copying its replacement (cp into a
+    # running binary fails with "text file busy"), preserving skipped helpers.
+    install_bin() {
+        local src="$1" name="$2"
+        [ -f "$src" ] || return 1
+        rm -f "$BIN_DIR/$name"
+        cp "$src" "$BIN_DIR/$name"
+        chmod +x "$BIN_DIR/$name"
+    }
+
+    install_bin "$src_bin/uscreen" uscreen
+    if [ -f "$src_bin/uscreen-gui" ]; then
+        install_bin "$src_bin/uscreen-gui" uscreen-gui
+    elif [ -e "$BIN_DIR/uscreen-gui" ]; then
+        info "Keeping existing $BIN_DIR/uscreen-gui (not present in build)"
+    else
+        warn "uscreen-gui not found, skipping"
+    fi
     if [ -f "$src_bin/evdi_helper" ]; then
-        cp "$src_bin/evdi_helper" "$BIN_DIR/evdi_helper"
+        install_bin "$src_bin/evdi_helper" evdi_helper
         # The release helper finds libevdi next to itself ($ORIGIN rpath).
         [ -f "$src_bin/libevdi.so.1.15.0" ] && cp -P "$src_bin"/libevdi.so.1* "$BIN_DIR/"
-    else
-        cp "$PROJECT_DIR/host/evdi/evdi_helper" "$BIN_DIR/evdi_helper"
+    elif [ -f "$PROJECT_DIR/host/evdi/evdi_helper" ]; then
+        install_bin "$PROJECT_DIR/host/evdi/evdi_helper" evdi_helper
+    elif [ -e "$BIN_DIR/evdi_helper" ]; then
+        info "Keeping existing $BIN_DIR/evdi_helper (evdi_helper was not built)"
     fi
-    chmod +x "$BIN_DIR/uscreen" "$BIN_DIR/evdi_helper"
+    if [ -f "$src_bin/hypr_helper" ]; then
+        install_bin "$src_bin/hypr_helper" hypr_helper
+    elif [ -f "$PROJECT_DIR/host/hypr/hypr_helper" ]; then
+        install_bin "$PROJECT_DIR/host/hypr/hypr_helper" hypr_helper
+    elif [ -e "$BIN_DIR/hypr_helper" ]; then
+        info "Keeping existing $BIN_DIR/hypr_helper (hypr_helper was not built)"
+    fi
     info "Binaries installed to $BIN_DIR"
 
     # Absolute path: the app menu does not necessarily have ~/.local/bin on
